@@ -435,14 +435,17 @@ class Gallery(commands.Cog):
         await ctx.defer()
         loaded = await images.fetch_many((r["url"] for r in rows), limit=9)
         if not loaded:
-            await ctx.reply(embed=error("Impossible de charger les images de cette collection."), mention_author=False)
-            return
+            # Repli : les PFP d'exemple générées par le bot restent toujours disponibles.
+            loaded = [art.make_abstract(512, "purple", r["id"]) for r in rows[:9]]
+            note = "Les images d'origine sont inaccessibles : visuels équivalents générés."
+        else:
+            note = f"**{len(loaded)}** PFP dans la planche ✦"
         while len(loaded) < 9 and len(loaded) < len(rows):
             loaded.append(loaded[len(loaded) % max(1, len(loaded))])
         board = images.collage(loaded[:9], size=1024, columns=3)
         e = embed(
             title=f"🎬 Mood board de {membre.display_name}",
-            description=f"**{len(loaded)}** PFP dans la planche ✦",
+            description=note,
             color=HEX["mint"],
             image="attachment://showcase.png",
         )

@@ -72,8 +72,9 @@ class Social(commands.Cog):
     # ── !av / avatar déjà dans gallery ───────────────────────────────────
 
     # ── !vote : PFP de la semaine ────────────────────────────────────────
-    @commands.hybrid_command(name="vote", aliases=["sondage", "concours"], description="Lance un vote de PFP (staff).")
+    @commands.hybrid_command(name="vote", aliases=["sondage-pfp", "concours"], description="Lance un vote de PFP (staff).")
     @commands.has_guild_permissions(manage_messages=True)
+    @discord.app_commands.describe(theme="Thème des candidats", candidats="Nombre de candidats (2 à 5)")
     async def vote(self, ctx: commands.Context, theme: Optional[str] = None, candidats: int = 4) -> None:
         if ctx.guild is None:
             return
@@ -82,33 +83,36 @@ class Social(commands.Cog):
         key = resolve_theme(theme) or random.choice(list(THEME_LABELS))
         n = max(2, min(5, candidats))
         variants = random.sample(range(0, 9999), k=n)
-        files = []
+        sheet = images.candidates_sheet([art.make_abstract(512, key, v) for v in variants])
+        view = VoteView([f"candidat_{i + 1}" for i in range(n)], timeout=300)
         e = embed(
-            title="🗳️ Vote de la PFP de la semaine",
-            description=(
-                f"Thème : **{THEME_LABELS[key][0]}**\n{LINE}\n"
-                "Clique sur le bouton correspondant à ta PFP préférée.\n"
-                "Aperçus ci-dessous, dans l'ordre des boutons."
-            ),
+            title="🗳️ Vote · PFP de la semaine",
+            description=f"Thème : **{THEME_LABELS[key][0]}**\n{LINE}\n"
+            "Clique sur le bouton du **numéro** de ta PFP préférée (2 à 5).\n"
+            "Vote anonyme, modifiable, résultats à la fin du vote.",
             color=art.palette_for(key)[1],
+            image="attachment://candidats.png",
         )
-        for i, v in enumerate(variants):
-            filename = f"candidat_{i + 1}.png"
-            files.append(discord.File(io.BytesIO(art.to_bytes(art.make_abstract(512, key, v))), filename=filename))
-            e.set_image(url=f"attachment://{filename}") if i == 0 else None
-        view = VoteView([f"candidat_{i}" for i in range(n)])
-        msg = await ctx.reply(embed=e, files=files, view=view, mention_author=False)
+        e.set_footer(text=f"Lancement par {ctx.author.display_name} · 5 minutes")
+        msg = await ctx.reply(
+            embed=e,
+            file=discord.File(io.BytesIO(art.to_bytes(sheet)), filename="candidats.png"),
+            view=view,
+            mention_author=False,
+        )
 
         async def on_timeout() -> None:
             try:
-                await msg.edit(embed=view.results_embed(), view=None)
-                winner = view.tally()
-                if winner:
-                    idx, count = winner[0]
+                results = view.results_embed()
+                await msg.edit(embed=results, view=None)
+                tally = view.tally()
+                if tally:
+                    idx, count = tally[0]
                     await ctx.send(
                         embed=embed(
                             "🏆 PFP de la semaine",
-                            f"La **PFP {idx + 1}** l'emporte avec **{count}** vote(s) ✦",
+                            f"La **PFP {idx + 1}** l'emporte avec **{count}** vote(s) ✦\n"
+                            f"`!pfp {key}` pour en générer d'autres dans ce thème.",
                             color=HEX["amber"],
                         )
                     )
@@ -116,9 +120,6 @@ class Social(commands.Cog):
                 pass
 
         view.on_timeout = on_timeout  # type: ignore[method-assign]
-
-        # Récupère l'image réelle du gagnant pour la vitrine
-        view.winning_theme = key  # type: ignore[attr-defined]
 
     # ── !suggest : suggestions de thèmes ────────────────────────────────
     @commands.hybrid_command(name="suggest", description="Suggère un thème de galerie à la communauté.")

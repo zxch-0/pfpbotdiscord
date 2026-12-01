@@ -242,6 +242,38 @@ def collage(images: Sequence[Image.Image], size: int = 1024, columns: int = 3) -
     return canvas
 
 
+def candidates_sheet(images_list: Sequence[Image.Image], size: int = 1024, columns: int = 5) -> Image.Image:
+    """Planche numérotée des candidats d'un vote (une image = tous les choix)."""
+    n = len(images_list)
+    columns = max(1, min(columns, n))
+    gap = 16
+    cell = (size - gap * (columns + 1)) // columns
+    header = 70
+    footer = 46
+    canvas = Image.new("RGB", (size, cell + gap * 2 + header + footer), art.hex_to_rgb("#0B0A12"))
+    d = ImageDraw.Draw(canvas, "RGBA")
+    d.text((gap + 4, 20), "VOTE · PFP DE LA SEMAINE", font=art.font(30, "bold"), fill=(248, 250, 252, 255))
+    art.sparkle(d, size - gap - 8, 38, 14, (253, 230, 138, 255))
+    for i, im in enumerate(images_list[:columns]):
+        x = gap + i * (cell + gap)
+        y = header + gap
+        tile = cover(im, cell)
+        mask = Image.new("L", (cell, cell), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, cell, cell), radius=16, fill=255)
+        canvas.paste(tile, (x, y), mask)
+        # Numéro en pastille
+        badge = Image.new("RGBA", (cell, cell), (0, 0, 0, 0))
+        bd = ImageDraw.Draw(badge)
+        r = cell * 0.13
+        bd.ellipse((8, 8, 8 + 2 * r, 8 + 2 * r), fill=(11, 10, 18, 235), outline=(255, 255, 255, 90), width=2)
+        f = art.font(int(r * 1.15), "black")
+        tw = bd.textlength(str(i + 1), font=f)
+        bd.text((8 + r - tw / 2, 8 + r - r * 0.62), str(i + 1), font=f, fill=(248, 250, 252, 255))
+        canvas.paste(badge, (x, y), badge)
+        d.text((x, y + cell + 10), f"Choix {i + 1}", font=art.font(20, "semibold"), fill=(196, 181, 253, 235))
+    return canvas
+
+
 async def fetch_image(session: aiohttp.ClientSession, url: str, timeout: float = 12.0) -> Optional[Image.Image]:
     try:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
