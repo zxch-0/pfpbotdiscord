@@ -148,7 +148,13 @@ python main.py
 ```
 
 Le bot expose aussi un tableau de bord sur <http://localhost:8080> (statut, latence, serveurs)
-et l'API `/health`, `/stats`, `/invite`.
+et l'API `/health`, `/stats`, `/invite`, `/banner.png`, `/icon.png`.
+
+Pour ne lancer **que** le tableau de bord (sans connexion Discord) :
+
+```bash
+DEV_DASHBOARD_ONLY=1 DISCORD_TOKEN=x PORT=8080 python main.py
+```
 
 ---
 

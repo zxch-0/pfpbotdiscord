@@ -25,6 +25,8 @@ services:
         value: INFO
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: DEV_DASHBOARD_ONLY
+        value: "0"
       - key: SELF_PING_URL
         sync: false        # ex. https://pfp-haven-bot.onrender.com
     disk:
