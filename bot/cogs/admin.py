@@ -11,6 +11,7 @@ from discord.ext import commands
 
 from .. import art
 from ..builder import BlueprintBuilder
+from ..config import CONFIG
 from ..constants import HEX, LINE
 from ..ui import embed, error, info, success, warning
 
@@ -82,6 +83,46 @@ class Admin(commands.Cog):
             mention_author=False,
         )
 
+    @commands.hybrid_command(
+        name="buildroles",
+        aliases=["roles", "choisissalons", "buildrole"],
+        description="Installe le salon « choisis tes salons » (masquer/afficher des catégories).",
+    )
+    @commands.has_guild_permissions(manage_guild=True)
+    async def buildroles(self, ctx: commands.Context) -> None:
+        if ctx.guild is None:
+            return
+        perms = ctx.guild.me.guild_permissions if ctx.guild.me else None
+        if perms and not (perms.manage_roles and perms.manage_channels):
+            await ctx.reply(
+                embed=error(
+                    "Il me manque les permissions **Gérer les rôles** et **Gérer les salons**. "
+                    "Donne-les-moi puis relance `/buildroles`."
+                ),
+                mention_author=False,
+            )
+            return
+        await ctx.defer()
+        result = await self.bot.builder.build_roles(ctx.guild)
+        channel = result.get("channel")
+        e = success(
+            "\n".join(
+                [
+                    f"**Salon :** {channel.mention if channel else '❌ introuvable'}",
+                    f"**Rôles de catégories :** {result['roles_total']} "
+                    f"({result['roles_created']} créé(s))",
+                    f"**Menu de rôles :** {'✅ publié' if result['roles_panel'] else '⚠️ non publié'}",
+                    f"**Panneau « choisis tes salons » :** {'✅ publié' if result['picker'] else '⚠️ non publié'}",
+                ]
+            )
+            + f"\n{LINE}\nTout le monde voit les catégories par défaut : les boutons servent à les **masquer**.",
+            title="Salons configurés",
+        )
+        warnings = [w for w in result.get("warnings", []) if "choisis tes salons" not in w]
+        if warnings:
+            e.add_field(name="À vérifier", value="\n".join(f"• {w}" for w in warnings[:5]), inline=False)
+        await ctx.reply(embed=e, mention_author=False)
+
     @commands.hybrid_command(name="refresh", description="Republie les messages épinglés (règles, rôles, aide).")
     @commands.has_guild_permissions(manage_guild=True)
     async def refresh(self, ctx: commands.Context) -> None:
@@ -93,6 +134,7 @@ class Admin(commands.Cog):
         builder = BlueprintBuilder(self.bot)
         channels = {c.name: c for c in ctx.guild.channels}
         await builder._anchors(ctx.guild, channels)
+        await builder.publish_channel_picker(ctx.guild)
         await ctx.reply(embed=success("Messages d'ancrage republiés ✦"), mention_author=False)
 
     # ── réglages ─────────────────────────────────────────────────────────
@@ -115,7 +157,7 @@ class Admin(commands.Cog):
             return r.mention if r else "—"
 
         e = embed(
-            title="⚙️ Configuration de PFP Haven",
+            title=f"⚙️ Configuration de {CONFIG.display_name(ctx.guild)}",
             description=f"Version du build : **{row['build_version']}**\n{LINE}",
             color=HEX["violet"],
             thumbnail=ctx.guild.icon.url if ctx.guild.icon else None,
@@ -129,6 +171,22 @@ class Admin(commands.Cog):
         e.add_field(name="🛡️ Staff", value=role(row["staff_role"]), inline=True)
         e.set_footer(text="!setlog #salon · !build · !repair")
         await ctx.reply(embed=e, mention_author=False)
+
+    @commands.hybrid_command(name="setroles", description="Définit le salon « choisis tes salons » pour ce serveur.")
+    @commands.has_guild_permissions(manage_guild=True)
+    async def setroles(self, ctx: commands.Context, salon: discord.TextChannel) -> None:
+        if ctx.guild is None:
+            return
+        self.db.set_setting(ctx.guild.id, roles_channel=salon.id)
+        ok = await self.bot.builder.publish_channel_picker(ctx.guild, salon)
+        if not ok:
+            await ctx.reply(embed=error("Le panneau n'a pas pu être publié."), mention_author=False)
+        await ctx.reply(
+            embed=success(
+                f"Le menu de rôles et le panneau **choisis tes salons** vivent désormais dans {salon.mention}."
+            ),
+            mention_author=False,
+        )
 
     @commands.hybrid_command(name="setlog", description="Définit le salon de logs.")
     @commands.has_guild_permissions(manage_guild=True)
@@ -325,7 +383,7 @@ class Admin(commands.Cog):
         raw = json.dumps(data, indent=2, default=str).encode()
         await ctx.reply(
             embed=success(f"Export de **{len(data['gallery'])}** visuels et **{len(data['collections'])}** entrées de collection."),
-            file=discord.File(io.BytesIO(raw), filename=f"pfp_haven_{ctx.guild.id}.json"),
+            file=discord.File(io.BytesIO(raw), filename=f"pfp_export_{ctx.guild.id}.json"),
             mention_author=False,
         )
 
@@ -397,7 +455,7 @@ class Admin(commands.Cog):
             title=f"✦ {titre or label}",
             description=desc,
             color=art.palette_for(key)[1],
-            footer="PFP Haven · publié par le staff",
+            footer=f"{CONFIG.display_name(ctx.guild)} · publié par le staff",
         )
         if attachment is not None:
             raw = await attachment.read()
@@ -442,7 +500,7 @@ class Admin(commands.Cog):
     @commands.has_guild_permissions(manage_guild=True)
     async def preview(self, ctx: commands.Context) -> None:
         icon = art.make_icon(512)
-        banner = art.make_banner(960, 540)
+        banner = art.make_banner(960, 540, title=CONFIG.display_name(ctx.guild))
         await ctx.reply(
             embed=embed("✨ Identité visuelle", "Aperçu généré par le bot.", color=HEX["violet"]),
             files=[

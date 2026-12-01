@@ -1,4 +1,4 @@
-"""Construction et réparation du serveur PFP Haven.
+"""Construction et réparation du serveur (blueprint « PFP Haven »).
 
 Le builder est **idempotent** : relancer `!build` ne duplique rien, il complète
 ce qui manque et met à jour les permissions. Chaque étape est indépendante pour
@@ -25,13 +25,15 @@ from .constants import (
     CUSTOM_EMOJIS,
     DEFAULT_COLOR,
     DROP_CHANNEL,
+    OPTIN_CATEGORIES,
+    ROLE_CHANNEL,
     HEX,
     LINE,
     MEMBER_ROLE_NAME,
     MOD_ROLE_NAME,
     STAFF_ROLE_NAME,
 )
-from .ui import RolesView, RulesView, embed
+from .ui import ChannelPickerView, RolesView, RulesView, channel_picker_embed, embed, optin_role_name
 
 log = logging.getLogger("pfp.builder")
 
@@ -158,6 +160,11 @@ class BlueprintBuilder:
         self.db = bot.db
         self.report = BuildReport()
 
+    @property
+    def brand(self) -> str:
+        """Nom affiché du serveur (nom réel si dispo, sinon SERVER_NAME)."""
+        return self.bot.brand
+
     async def run(self, guild: discord.Guild) -> BuildReport:
         self.report = BuildReport()
         me = guild.me or guild.get_member(self.bot.user.id)  # type: ignore[union-attr]
@@ -189,7 +196,7 @@ class BlueprintBuilder:
                             guild, me, cat_spec.mode, staff_role,
                             any(c.write == "everyone" for c in cat_spec.channels),
                         ),
-                        reason="Construction du blueprint PFP Haven",
+                        reason="Construction du blueprint",
                     )
                     self.report.categories += 1
                     cats[cat_spec.name] = category
@@ -235,7 +242,7 @@ class BlueprintBuilder:
         try:
             await guild.edit(
                 name=guild.name,
-                description="✦ Galerie communautaire de photos de profil · inspiration, drops et collections ✦",
+                description=f"✦ {self.brand} · galerie communautaire de photos de profil ✦",
                 default_notifications=discord.NotificationLevel.only_mentions,
                 **{k: v for k, v in kwargs.items() if v is not None},
             )
@@ -280,11 +287,11 @@ class BlueprintBuilder:
     async def _branding(self, guild: discord.Guild) -> None:
         try:
             icon = art.make_icon(512)
-            banner = art.make_banner(960, 540)
+            banner = art.make_banner(960, 540, title=self.brand)
             await guild.edit(
                 icon=art.to_bytes(icon),
                 banner=art.to_bytes(banner),
-                reason="Identité visuelle PFP Haven",
+                reason=f"Identité visuelle — {self.brand}",
             )
         except (discord.HTTPException, discord.InvalidArgument):
             self.report.warnings.append("Impossible de définir l'icône/bannière (boost niveau 2 requis pour la bannière).")
@@ -311,7 +318,7 @@ class BlueprintBuilder:
                         permissions=perms,
                         hoist=hoist,
                         mentionable=mentionable,
-                        reason="Rôle structurant PFP Haven",
+                        reason="Construction du blueprint",
                     )
                     self.report.roles += 1
                     return role
@@ -370,7 +377,7 @@ class BlueprintBuilder:
                     name="🔇 Muted",
                     colour=discord.Colour.from_str(HEX["grey"]),
                     permissions=discord.Permissions.none(),
-                    reason="Rôle muet PFP Haven",
+                    reason="Construction du blueprint",
                 )
                 self.report.roles += 1
             except discord.HTTPException:
@@ -399,6 +406,7 @@ class BlueprintBuilder:
                 except discord.HTTPException:
                     pass
 
+        await self.ensure_optin_roles(guild)
         # Le bot doit être haut dans la hiérarchie pour créer/gérer les salons.
         try:
             me = guild.me
@@ -411,6 +419,96 @@ class BlueprintBuilder:
             )
 
         return owner, admin, mod, member, muted
+
+    # ── « choisis tes salons » ───────────────────────────────────────────
+    async def ensure_optin_roles(self, guild: discord.Guild) -> int:
+        """Crée les rôles de masquage manquants. Retourne le nombre créé."""
+        created = 0
+        for key in OPTIN_CATEGORIES:
+            name = optin_role_name(key)
+            if discord.utils.get(guild.roles, name=name) is not None:
+                continue
+            try:
+                await guild.create_role(
+                    name=name,
+                    colour=discord.Colour.from_str(HEX["silver"]),
+                    permissions=discord.Permissions.none(),
+                    mentionable=False,
+                    reason="Choisis tes salons (optionnel)",
+                )
+                created += 1
+                self.report.roles += 1
+                await asyncio.sleep(0.15)
+            except discord.HTTPException:
+                self.report.warnings.append(f"Rôle « {name} » non créé (permissions ?).")
+        return created
+
+    def role_channel(self, guild: discord.Guild):
+        """Retrouve le salon « choisis tes salons » s'il existe déjà."""
+        row = self.db.get_guild(guild.id)
+        try:
+            saved = row["roles_channel"] if row else None
+        except (IndexError, KeyError):
+            saved = None
+        if saved:
+            channel = guild.get_channel(int(saved))
+            if isinstance(channel, discord.TextChannel):
+                return channel
+        return discord.utils.find(
+            lambda c: isinstance(c, discord.TextChannel) and "choisis-tes-salons" in c.name,
+            guild.text_channels,
+        )
+
+    async def ensure_role_channel(self, guild: discord.Guild, cache: dict | None = None):
+        """Retourne le salon « choisis tes salons », en le créant au besoin."""
+        channel = self.role_channel(guild)
+        if channel is not None:
+            return channel
+        category = discord.utils.get(guild.categories, name="🚪 Accueil")
+        if category is None and cache:
+            # En sortie de build, les catégories viennent d'être créées : le cache
+            # de `guild.categories` peut être en retard d'un rafraîchissement.
+            category = next((c for c in cache.values() if isinstance(c, discord.CategoryChannel) and "Accueil" in c.name), None)
+        try:
+            channel = await guild.create_text_channel(
+                ROLE_CHANNEL,
+                category=category,
+                topic="Choisis les salons que tu veux voir dans ta barre latérale.",
+                reason="Choisis tes salons",
+            )
+            self.report.channels += 1
+            return channel
+        except discord.HTTPException:
+            self.report.warnings.append("Salon « choisis tes salons » non créé.")
+            return None
+
+    async def publish_channel_picker(self, guild: discord.Guild, channel=None, cache: dict | None = None) -> bool:  # noqa: ANN001
+        """(Ré)publie le panneau persistant « choisis tes salons »."""
+        channel = channel or await self.ensure_role_channel(guild, cache)
+        if not isinstance(channel, discord.TextChannel):
+            self.report.warnings.append("Panneau « choisis tes salons » non publié (salon introuvable).")
+            return False
+        try:
+            await _upsert_anchor(channel, self.bot, "channels", channel_picker_embed(guild), ChannelPickerView())
+            return True
+        except discord.HTTPException:
+            self.report.warnings.append("Panneau « choisis tes salons » non publié.")
+            return False
+
+    async def build_roles(self, guild: discord.Guild) -> dict:
+        """Installe (ou réinstalle) tout le système « choisis tes salons »."""
+        created = await self.ensure_optin_roles(guild)
+        channel = await self.ensure_role_channel(guild)
+        roles_ok = await self._publish_role_panel(guild, channel)
+        picker_ok = await self.publish_channel_picker(guild, channel)
+        return {
+            "roles_created": created,
+            "roles_total": len(OPTIN_CATEGORIES),
+            "channel": channel,
+            "roles_panel": roles_ok,
+            "picker": picker_ok,
+            "warnings": list(self.report.warnings),
+        }
 
     # ── salons ───────────────────────────────────────────────────────────
     def _category_overwrites(self, guild, bot, mode, staff_role, allow_write: bool = False):
@@ -446,11 +544,11 @@ class BlueprintBuilder:
                 slowmode_delay=spec.slowmode,
                 available_tags=tags or None,
                 default_layout=discord.ForumLayoutType.gallery_view if "suggestions" in spec.name else discord.ForumLayoutType.list_view,
-                reason="Construction du blueprint PFP Haven",
+                reason="Construction du blueprint",
             )
         if spec.kind == "voice":
             return await guild.create_voice_channel(
-                spec.name, category=category, overwrites=ow, reason="Construction du blueprint PFP Haven"
+                spec.name, category=category, overwrites=ow, reason="Construction du blueprint"
             )
         return await guild.create_text_channel(
             spec.name,
@@ -458,7 +556,7 @@ class BlueprintBuilder:
             topic=spec.topic or None,
             overwrites=ow,
             slowmode_delay=spec.slowmode,
-            reason="Construction du blueprint PFP Haven",
+            reason="Construction du blueprint",
         )
 
     async def _update_channel(self, ch, spec: ChannelSpec, guild, me, staff_role, member_role, muted_role):
@@ -494,7 +592,7 @@ class BlueprintBuilder:
                         staff_role,
                         any(c.write == "everyone" for c in cat_spec.channels),
                     ),
-                    reason="Mise à jour des permissions PFP Haven",
+                    reason="Construction du blueprint",
                 )
             except discord.HTTPException:
                 pass
@@ -526,7 +624,7 @@ class BlueprintBuilder:
             if name in existing:
                 continue
             try:
-                await guild.create_custom_emoji(name=name, image=art.emoji_png(name), reason="Décoration PFP Haven")
+                await guild.create_custom_emoji(name=name, image=art.emoji_png(name), reason=f"Décoration — {self.brand}")
                 self.report.emojis += 1
                 await asyncio.sleep(0.4)
             except discord.HTTPException:
@@ -561,7 +659,7 @@ class BlueprintBuilder:
                             color=art.palette_for(key)[1],
                             image="attachment://" + file.filename,
                         )
-                        emb.set_footer(text="PFP Haven · visuel d'exemple généré")
+                        emb.set_footer(text=f"{self.brand} · visuel d'exemple généré")
                         msg = await ch.send(embed=emb, file=file, view=view)
                         self.db.add_item(guild.id, ch.id, msg.id, f"{title_base} #{variant + 1}", key, variant)
                         self.report.seeded += 1
@@ -571,6 +669,29 @@ class BlueprintBuilder:
                     await asyncio.sleep(0.6)
 
     # ── ancres (messages persistants) ────────────────────────────────────
+    async def _publish_role_panel(self, guild: discord.Guild, channel) -> bool:  # noqa: ANN001
+        """Publie le menu de rôles de style/personnalisation."""
+        if not isinstance(channel, discord.TextChannel):
+            return False
+        self.db.set_setting(guild.id, roles_channel=channel.id)
+        try:
+            roles = {r.name: r for r in guild.roles}
+            view = RolesView(STYLE_ROLES, roles, guild.id)
+            e = embed(
+                title="🎨 Choisis tes rôles",
+                description=(
+                    f"Personnalise ton expérience : sélectionne les rôles qui te ressemblent.\n{LINE}\n"
+                    + "\n".join(f"**{group}**\n" + " · ".join(vals) for group, vals in STYLE_ROLES.items())
+                    + f"\n{LINE}\nLes rôles sont libres : repasse quand tu veux, rien n'est définitif."
+                ),
+                color=HEX["rose"],
+            )
+            await _upsert_anchor(channel, self.bot, "roles", e, view)
+            return True
+        except discord.HTTPException:
+            self.report.warnings.append("Menu de rôles non publié.")
+            return False
+
     async def _anchors(self, guild: discord.Guild, channels: dict, member_role=None) -> None:
         by_key: dict[str, discord.abc.GuildChannel] = {}
         for name, ch in channels.items():
@@ -585,9 +706,9 @@ class BlueprintBuilder:
             try:
                 view = RulesView(member_role.id if member_role else None)
                 e = embed(
-                    title="📜 Règles de PFP Haven",
+                    title=f"📜 Règles de {self.brand}",
                     description=(
-                        f"Bienvenue dans la maison des photos de profil ✦\n{LINE}\n"
+                        f"Bienvenue sur **{self.brand}**, la maison des photos de profil ✦\n{LINE}\n"
                         "**1.** Sois respectueux : aucune insulte, harcèlement ou discrimination.\n"
                         "**2.** Une PFP par message dans les galeries, avec un titre clair.\n"
                         "**3.** Pas de NSFW, de contenu haineux ou de visuels protégés par un copyright strict.\n"
@@ -607,7 +728,7 @@ class BlueprintBuilder:
         if isinstance(bot_ch, discord.TextChannel):
             try:
                 e = embed(
-                    title="🤖 PFP Haven — commandes",
+                    title=f"🤖 {self.brand} — commandes",
                     description=(
                         f"Le bot tient toute la galerie. Voici les commandes de base :\n{LINE}\n"
                         "`!help` · le menu complet des commandes\n"
@@ -626,27 +747,21 @@ class BlueprintBuilder:
             except discord.HTTPException:
                 self.report.warnings.append("Message d'aide non publié.")
 
-        # Menu de rôles
+        # Salon « choisis tes salons » : menus de rôles + sélection des catégories
         role_ch = None
         for name, ch in channels.items():
             if "choisis-tes-salons" in name:
                 role_ch = ch
         if isinstance(role_ch, discord.TextChannel):
-            try:
-                roles = {r.name: r for r in guild.roles}
-                view = RolesView(STYLE_ROLES, roles, guild.id)
-                e = embed(
-                    title="🎨 Choisis tes rôles",
-                    description=(
-                        f"Personnalise ton expérience : sélectionne les rôles qui te ressemblent.\n{LINE}\n"
-                        + "\n".join(f"**{group}**\n" + " · ".join(vals) for group, vals in STYLE_ROLES.items())
-                        + f"\n{LINE}\nLes rôles sont libres : repasse quand tu veux, rien n'est définitif."
-                    ),
-                    color=HEX["rose"],
-                )
-                await _upsert_anchor(role_ch, self.bot, "roles", e, view)
-            except discord.HTTPException:
-                self.report.warnings.append("Menu de rôles non publié.")
+            await self._publish_role_panel(guild, role_ch)
+            await self.publish_channel_picker(guild, role_ch)
+        else:
+            # Serveur déjà construit sans ce salon : `/buildroles` l'installe.
+            created = await self.ensure_role_channel(guild, channels)
+            if isinstance(created, discord.TextChannel):
+                await self.ensure_optin_roles(guild)
+                await self._publish_role_panel(guild, created)
+                await self.publish_channel_picker(guild, created)
 
         # Message d'accueil des galeries (une seule fois par salon)
         for cat_spec in BLUEPRINT:
@@ -705,7 +820,7 @@ class BlueprintBuilder:
                     enabled=True,
                     exempt_roles=[staff_role] if staff_role else [],
                     exempt_channels=[alert_channel] if alert_channel else [],
-                    reason="Protection PFP Haven",
+                    reason=f"Protection — {self.brand}",
                 )
             except discord.HTTPException:
                 self.report.warnings.append(f"Règle AutoMod « {name} » non créée.")
@@ -749,7 +864,7 @@ class BlueprintBuilder:
             color=art.palette_for(key)[1],
             image="attachment://drop.png",
         )
-        e.set_footer(text="PFP Haven · un drop chaque jour à 10h")
+        e.set_footer(text=f"{self.brand} · un drop chaque jour à 10h")
         msg = await channel.send(embed=e, file=file)
         self.db.set_setting(guild.id, last_drop=msg.created_at.date().isoformat())
         return msg
@@ -797,7 +912,7 @@ async def _send_intro_once(channel: discord.TextChannel, bot, text: str) -> None
 
     try:
         e = embed(
-            title="🖼️ Galerie PFP Haven",
+            title=f"🖼️ Galerie {getattr(bot, 'brand', '') or ''}".strip(),
             description=f"{text}\n{LINE}\n**Les membres peuvent lire, pas écrire** : "
             "les publications sont faites par le staff.\n"
             "Une PFP te plaît ? Clique sur ⭐ pour la recommander au staff, "

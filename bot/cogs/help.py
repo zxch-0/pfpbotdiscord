@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from discord.ext import commands
 
+from ..config import CONFIG
 from ..ui import HelpView, embed
 
 
 class Help(commands.Cog):
-    """Le menu d'aide de PFP Haven."""
+    """Le menu d'aide du bot."""
 
     def __init__(self, bot) -> None:
         self.bot = bot
@@ -25,7 +26,7 @@ class Help(commands.Cog):
     @commands.hybrid_command(name="invite", description="Lien d'invitation du bot.")
     async def invite(self, ctx: commands.Context) -> None:
         e = embed(
-            title="🔗 Inviter PFP Haven",
+            title=f"🔗 Inviter {CONFIG.brand}",
             description=f"**[Clique ici pour inviter le bot]\\n{self.bot.invite_url()}\\n\\n"
             "Utilise le lien **Administrateur** pour que `!build` puisse tout construire.",
             color="#8B5CF6",

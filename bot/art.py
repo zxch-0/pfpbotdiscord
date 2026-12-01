@@ -28,6 +28,26 @@ _FONTS = {
     "black": "Poppins-ExtraBold.ttf",
 }
 
+# Poppins ne couvre pas l'alphabet arabe : on lui adjoint Noto Sans Arabic
+# (SIL OFL), qui contient toutes les formes de présentation (U+FE70–U+FEFF).
+_ARABIC_FONTS = {
+    "regular": "NotoArabic-Regular.ttf",
+    "medium": "NotoArabic-Medium.ttf",
+    "semibold": "NotoArabic-Medium.ttf",
+    "bold": "NotoArabic-Bold.ttf",
+    "black": "NotoArabic-Bold.ttf",
+}
+
+try:  # shaping optionnel : rendu natif si Pillow embarque Raqm
+    import arabic_reshaper
+    from bidi.algorithm import get_display as _bidi_display
+
+    _HAS_RTL = True
+except Exception:  # pragma: no cover - dépendances absentes
+    _HAS_RTL = False
+
+_FONT_CACHE: dict[tuple[str, int, str], ImageFont.FreeTypeFont] = {}
+
 
 # ─────────────────────────────────────────────────────────────────────────
 #  Utilitaires couleur
@@ -54,8 +74,79 @@ def darken(color: str, t: float) -> str:
     return mix(color, "#000000", t)
 
 
-def font(size: int, weight: str = "bold") -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(str(FONT_DIR / _FONTS.get(weight, _FONTS["bold"])), size)
+def font(size: int, weight: str = "bold", script: str = "latin") -> ImageFont.FreeTypeFont:
+    """Police Poppins (latin) ou Tajawal (arabe), avec cache."""
+    size = max(6, int(size))
+    weight = weight if weight in _FONTS else "bold"
+    table = _ARABIC_FONTS if script == "arabic" else _FONTS
+    key = (script, size, weight)
+    cached = _FONT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        loaded = ImageFont.truetype(str(FONT_DIR / table[weight]), size)
+    except OSError:  # pragma: no cover - fichier manquant
+        loaded = ImageFont.truetype(str(FONT_DIR / _FONTS[weight]), size)
+    _FONT_CACHE[key] = loaded
+    return loaded
+
+
+_RTL_RANGES = (
+    (0x0590, 0x05FF),  # hébreu
+    (0x0600, 0x06FF),  # arabe
+    (0x0750, 0x077F),  # arabe étendu
+    (0x08A0, 0x08FF),  # arabe étendu-A
+    (0xFB50, 0xFDFF),  # formes de présentation A
+    (0xFE70, 0xFEFF),  # formes de présentation B
+)
+
+
+def is_rtl(text: str) -> bool:
+    """Vrai si le texte contient au moins une lettre arabe/hébraïque."""
+    for ch in str(text):
+        o = ord(ch)
+        for lo, hi in _RTL_RANGES:
+            if lo <= o <= hi:
+                return True
+    return False
+
+
+def shape_text(text: str) -> str:
+    """Prépare un texte pour Pillow SANS support Raqm.
+
+    - reshaping : chaque lettre arabe devient sa forme contextuelle (initiale,
+      médiane, finale, isolée) — indispensable car les polices stockent les
+      glyphes de présentation, pas la logique de ligature ;
+    - bidi : réordonne visuellement la ligne (l'arabe doit se lire de droite à
+      gauche, les mots latins restent de gauche à droite).
+    """
+    text = str(text)
+    if not is_rtl(text) or not _HAS_RTL:
+        return text
+    try:
+        return _bidi_display(arabic_reshaper.reshape(text))
+    except Exception:  # pragma: no cover
+        return text
+
+
+def prepare(text: str) -> tuple[str, str]:
+    """Renvoie (texte prêt à dessiner, script de la police)."""
+    if is_rtl(text):
+        return shape_text(text), "arabic"
+    return str(text), "latin"
+
+
+def draw_text(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[float, float],
+    text: str,
+    size: int,
+    weight: str = "bold",
+    fill=(248, 250, 252, 255),
+) -> None:
+    """Dessine un texte en choisissant automatiquement la bonne police/écriture."""
+    rendered, script = prepare(text)
+    draw.text(xy, rendered, font=font(size, weight, script), fill=fill)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -493,7 +584,12 @@ def make_icon(size: int = 512) -> Image.Image:
     return img.convert("RGB")
 
 
-def make_banner(width: int = 960, height: int = 540) -> Image.Image:
+def make_banner(
+    width: int = 960,
+    height: int = 540,
+    title: str = "",
+    subtitle: str = "GALERIE · COMMUNAUTÉ · INSPIRATION",
+) -> Image.Image:
     img = ambient_base(
         (width, height),
         ["#0B0A12", "#22104A", "#4C1D95", "#6D28D9"],
@@ -507,15 +603,39 @@ def make_banner(width: int = 960, height: int = 540) -> Image.Image:
     # ~40 % des scintillements sont posés APRÈS le titre : profondeur visuelle.
     _scatter_sparkles(img, ["#F8FAFC", "#FDE68A", "#C4B5FD"], 12, 55, (2, 9))
 
-    f_big = font(int(height * 0.15), "black")
     f_mid = font(int(height * 0.052), "medium")
     f_small = font(int(height * 0.036), "semibold")
 
+    shown_title = title.strip() or "PFP Haven"
+    script = "arabic" if is_rtl(shown_title) else "latin"
+    rendered = shape_text(shown_title)
+
+    # Taille du titre adaptée au nom (latin ou arabe, plus ou moins long)
+    max_title_width = width * 0.58
+    size = int(height * 0.15)
+    while size > int(height * 0.07):
+        candidate = font(size, "black", script)
+        if d.textlength(rendered, font=candidate) <= max_title_width:
+            break
+        size -= 2
+    # On mesure l'encre réelle : l'arabe descend sous l'ascender, contrairement
+    # au latin — sans ça le sous-titre chevaucherait le titre.
+    bbox = d.textbbox((0, 0), rendered, font=font(size, "black", script))
+    ink_h = bbox[3] - bbox[1]
+    title_top = height * 0.235
+    title_y = title_top - bbox[1]
+
     # Étoile logo + titre
-    sparkle(d, width * 0.075, height * 0.33, height * 0.048, (253, 230, 138, 255))
-    d.text((width * 0.11, height * 0.265), "PFP HAVEN", font=f_big, fill=(248, 250, 252, 255))
-    sub = "GALERIE · COMMUNAUTÉ · INSPIRATION"
-    d.text((width * 0.112, height * 0.435), sub, font=f_small, fill=(196, 181, 253, 240))
+    sparkle(d, width * 0.075, title_top + ink_h * 0.5, height * 0.048, (253, 230, 138, 255))
+    draw_text(d, (width * 0.11, title_y), shown_title, size, "black", (248, 250, 252, 255))
+    draw_text(
+        d,
+        (width * 0.112, title_top + ink_h + height * 0.028),
+        subtitle,
+        f_small.size,
+        "semibold",
+        (196, 181, 253, 240),
+    )
 
     # Ligne dégradée sous le titre
     line_y = int(height * 0.565)

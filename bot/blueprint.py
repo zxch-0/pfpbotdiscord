@@ -53,7 +53,7 @@ BLUEPRINT: tuple[CategorySpec, ...] = (
             ),
             ChannelSpec(
                 "📢・annonces",
-                topic="Les annonces officielles de PFP Haven. Suis le salon pour ne rien manquer !",
+                topic="Les annonces officielles du serveur. Suis le salon pour ne rien manquer !",
                 write="staff",
             ),
             ChannelSpec(
@@ -193,7 +193,7 @@ BLUEPRINT: tuple[CategorySpec, ...] = (
             ),
             ChannelSpec(
                 "💜・violet-mystique",
-                topic="Violet, améthyste et magie — la couleur signature de PFP Haven.",
+                topic="Violet, améthyste et magie — la couleur signature du serveur.",
                 seed_key="purple",
             ),
             ChannelSpec(

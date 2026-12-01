@@ -2,3 +2,6 @@ discord.py>=2.4,<3
 Pillow>=10.2
 aiohttp>=3.9
 python-dotenv>=1.0
+# Shaping arabe pour les cartes générées (police Noto Sans Arabic embarquée)
+arabic-reshaper>=3.0
+python-bidi>=0.4

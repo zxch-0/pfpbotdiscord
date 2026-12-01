@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import discord
 
+from .config import CONFIG
 from .constants import (
     DEFAULT_COLOR,
     ERROR_COLOR,
     LINE,
+    OPTIN_CATEGORIES,
     SUCCESS_COLOR,
     WARNING_COLOR,
     HEX,
@@ -242,13 +244,131 @@ class RulesView(discord.ui.View):
         await interaction.user.add_roles(role, reason="Acceptation des règles")
         await interaction.response.send_message(
             embed=success(
-                f"Bienvenue dans **PFP Haven** ! Le rôle {role.mention} t'a été donné.\n\n"
+                f"Bienvenue sur **{CONFIG.display_name(interaction.guild)}** ! Le rôle {role.mention} t'a été donné.\n\n"
                 f"{LINE}\nPasse par **🎨・choisis-tes-salons** pour prendre tes rôles de style, "
                 f"puis explore les galeries et fais `!help` pour découvrir les commandes.",
                 title="Accès débloqué",
             ),
             ephemeral=True,
         )
+
+
+# ─────────────────────────────────────────────────────────────────────────
+#  « Choisis tes salons » : masquer/afficher des catégories entières
+# ─────────────────────────────────────────────────────────────────────────
+# `discord.ui.ChannelSelect` ne gère que des salons : on expose donc un bouton
+# par catégorie du blueprint. L'état est porté PAR LES RÔLES : un membre qui a
+# le rôle voit la catégorie, sinon elle est masquée à son niveau. Le serveur
+# reste lisible pour tout le monde grâce à cet opt-in explicite.
+def optin_role_name(key: str) -> str:
+    meta = OPTIN_CATEGORIES.get(key, {})
+    return str(meta.get("role", f"📂 {key}"))
+
+
+def optin_has_access(member: discord.Member, key: str) -> bool:
+    """True si le membre n'a pas explicitement masqué la catégorie."""
+    role = discord.utils.get(member.roles, name=optin_role_name(key))
+    return role is None
+
+
+class OptinButton(discord.ui.Button):
+    """Bouton persistant d'une catégorie « choisis tes salons »."""
+
+    def __init__(self, key: str, shown: bool, row: int = 0) -> None:
+        meta = OPTIN_CATEGORIES.get(key, {})
+        super().__init__(
+            label=str(meta.get("label", key))[:80],
+            emoji=str(meta.get("emoji", "📂")),
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"pfp_optin_{key}",
+            row=row,
+        )
+        self.key = key
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not isinstance(interaction.user, discord.Member) or interaction.guild is None:
+            return
+        meta = OPTIN_CATEGORIES.get(self.key, {})
+        label = str(meta.get("label", self.key))
+        role = discord.utils.get(interaction.guild.roles, name=optin_role_name(self.key))
+        if role is None:
+            await interaction.response.send_message(
+                embed=error(f"Le rôle **{optin_role_name(self.key)}** est introuvable. Lance `/buildroles`."),
+                ephemeral=True,
+            )
+            return
+        try:
+            if role in interaction.user.roles:
+                await interaction.user.remove_roles(role, reason="Choisis tes salons")
+                msg = f"**{label}** est maintenant masquée pour toi. Clique à nouveau pour la retrouver."
+            else:
+                await interaction.user.add_roles(role, reason="Choisis tes salons")
+                msg = f"**{label}** est maintenant visible. Clique à nouveau pour la masquer."
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                embed=error("Impossible de modifier tes accès. Réessaie dans un instant."), ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            embed=embed("🎛️ Tes salons", msg, color=HEX["lilac"]),
+            ephemeral=True,
+        )
+
+
+class OptinResetButton(discord.ui.Button):
+    """Restaure toutes les catégories (retire les rôles de masquage)."""
+
+    def __init__(self, row: int = 2) -> None:
+        super().__init__(label="Tout afficher", emoji="✨", style=discord.ButtonStyle.primary, custom_id="pfp_optin_all", row=row)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not isinstance(interaction.user, discord.Member) or interaction.guild is None:
+            return
+        names = {optin_role_name(k) for k in OPTIN_CATEGORIES}
+        roles = [r for r in interaction.user.roles if r.name in names]
+        if not roles:
+            await interaction.response.send_message(
+                embed=info("Toutes les catégories sont déjà visibles ✦"), ephemeral=True
+            )
+            return
+        try:
+            await interaction.user.remove_roles(*roles, reason="Choisis tes salons (reset)")
+        except discord.HTTPException:
+            await interaction.response.send_message(embed=error("Modification impossible, réessaie."), ephemeral=True)
+            return
+        await interaction.response.send_message(
+            embed=success("Toutes les catégories sont de nouveau visibles ✦", title="Réinitialisé"), ephemeral=True
+        )
+
+
+class ChannelPickerView(discord.ui.View):
+    """Panneau persistant « choisis tes salons » (un bouton par catégorie)."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        # 5 boutons maximum par rangée (limite Discord)
+        for index, key in enumerate(OPTIN_CATEGORIES):
+            self.add_item(OptinButton(key, shown=False, row=index // 5))
+        self.add_item(OptinResetButton(row=len(OPTIN_CATEGORIES) // 5))
+
+
+def channel_picker_embed(guild=None) -> discord.Embed:  # noqa: ANN001
+    """Embed du panneau « choisis tes salons »."""
+    lines = [
+        f"- {meta['emoji']} **{meta['label']}** — {meta['description']}"
+        for meta in OPTIN_CATEGORIES.values()
+    ]
+    return embed(
+        title="🎛️ Choisis tes salons",
+        description=(
+            "Toutes les catégories sont **visibles par défaut** : tu choisis ici lesquelles\n"
+            "garder dans ta barre latérale. Rien n'est perdu, tu peux revenir quand tu veux ✦\n"
+            f"{LINE}\n" + "\n".join(lines) + f"\n{LINE}\n"
+            "Clique sur une catégorie pour la **masquer** (re-clique pour la retrouver).\n"
+            "Les rôles de style se choisissent juste au-dessus 👆"
+        ),
+        color=HEX["violet"],
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -314,6 +434,14 @@ PAGES: list[tuple[str, str]] = [
         "`!stats` · statistiques du serveur",
     ),
     (
+        "🎛️ Mes salons",
+        "`/buildroles` · installe le salon « choisis tes salons » (admin)\n"
+        "`🎨・choisis-tes-salons` · menus de rôles de style\n"
+        "Boutons sous le panneau · masquent/affichent une catégorie\n"
+        "`✨ Tout afficher` · réinitialise tes catégories\n"
+        "Rien n'est définitif : re-clique pour revenir en arrière",
+    ),
+    (
         "💎 Collection",
         "`!save [url]` · ajoute une PFP à ta collection\n"
         "`!collection [@membre]` · affiche ta collection\n"
@@ -346,7 +474,7 @@ PAGES: list[tuple[str, str]] = [
         "`!profile [@membre]` · carte de profil stylisée\n"
         "`!birthday <jj/mm>` · enregistre ton anniversaire\n"
         "`!birthdays` · les anniversaires à venir\n"
-        "`!av [@membre]` · avatar encadré façon PFP Haven\n"
+        "`!av [@membre]` · avatar encadré, prêt à l'emploi\n"
         "`!rate [@membre]` · note ta PFP (fun)\n"
         "`!warn/@warn` · gestion des avertissements (staff)",
     ),
@@ -372,7 +500,7 @@ class HelpView(discord.ui.View):
             description=f"{body}\n{LINE}\n`{self.prefix}help` pour revoir ce menu.",
             color=HEX["violet"],
         )
-        e.set_footer(text="PFP Haven · bot de galerie de photos de profil")
+        e.set_footer(text=f"{CONFIG.brand} · bot de galerie de photos de profil")
         return e
 
     @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
