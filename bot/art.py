@@ -504,10 +504,8 @@ def make_banner(width: int = 960, height: int = 540) -> Image.Image:
     img = Image.alpha_composite(img, soft_glow((width, height), "#F472B6", (width * 0.88, height * 0.15), height * 0.45, 85))
     d = ImageDraw.Draw(img, "RGBA")
     _scatter_sparkles(img, ["#F8FAFC", "#C4B5FD", "#FDE68A", "#22D3EE"], 40, 7, (3, 16))
-
-    # Lignes diagonales très discrètes
-    for i in range(-height, width, 64):
-        d.line((i, height, i + height, 0), fill=(255, 255, 255, 6), width=1)
+    # ~40 % des scintillements sont posés APRÈS le titre : profondeur visuelle.
+    _scatter_sparkles(img, ["#F8FAFC", "#FDE68A", "#C4B5FD"], 12, 55, (2, 9))
 
     f_big = font(int(height * 0.15), "black")
     f_mid = font(int(height * 0.052), "medium")
