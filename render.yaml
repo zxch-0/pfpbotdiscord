@@ -1,0 +1,35 @@
+# ─────────────────────────────────────────────────────────────
+#  Render Blueprint · PFP Haven
+#  Déploie le bot Discord + son serveur de santé en un clic.
+# ─────────────────────────────────────────────────────────────
+services:
+  - type: web
+    name: pfp-haven-bot
+    runtime: python
+    plan: starter          # `free` fonctionne aussi (le bot s'auto-maintient éveillé)
+    region: frankfurt
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false        # secret à renseigner dans le dashboard Render
+      - key: GUILD_ID
+        sync: false
+      - key: DATA_DIR
+        value: data
+      - key: GALLERY_SEED_COUNT
+        value: "2"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: DEV_DASHBOARD_ONLY
+        value: "0"
+      - key: SELF_PING_URL
+        sync: false        # ex. https://pfp-haven-bot.onrender.com
+    disk:
+      name: pfp-data
+      mountPath: /opt/render/project/src/data
+      sizeGB: 1
