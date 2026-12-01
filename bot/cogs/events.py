@@ -12,6 +12,7 @@ from discord.ext import commands, tasks
 
 from .. import art, images
 from ..blueprint import BLUEPRINT
+from ..config import CONFIG
 from ..constants import HEX, LINE
 from ..ui import embed
 
@@ -74,7 +75,7 @@ class Events(commands.Cog):
             color=art.palette_for(key)[1],
             image="attachment://drop.png",
         )
-        e.set_footer(text="PFP Haven · un drop chaque matin")
+        e.set_footer(text=f"{CONFIG.display_name(guild)} · un drop chaque matin")
         try:
             await channel.send(embed=e, file=discord.File(io.BytesIO(art.to_bytes(img)), filename="drop.png"))
         except discord.HTTPException:
@@ -128,7 +129,7 @@ class Events(commands.Cog):
             channel_count=len(guild.channels),
         )
         e = embed(
-            title="🎉 Bienvenue chez PFP Haven",
+            title=f"🎉 Bienvenue chez {CONFIG.display_name(member.guild)}",
             description=(
                 f"{member.mention} vient d'arriver ✦\n{LINE}\n"
                 "**Tes premiers pas :**\n"

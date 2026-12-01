@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     staff_role      INTEGER,
     announce_role   INTEGER,
     submission_channel INTEGER,
+    roles_channel   INTEGER,
     drop_hour       INTEGER DEFAULT 10,
     last_drop       TEXT,
     last_drop_key   TEXT,
@@ -118,6 +119,7 @@ class Database:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(guild_settings)")}
         for name, ddl in (
             ("submission_channel", "INTEGER"),
+            ("roles_channel", "INTEGER"),
             ("last_drop_key", "TEXT"),
             ("build_version", "INTEGER DEFAULT 0"),
         ):

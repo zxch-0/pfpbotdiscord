@@ -137,6 +137,38 @@ def test_cards_handle_exotic_names():
     assert _assert_png(raw)
 
 
+def test_arabic_rendering():
+    """Le nom arabe du serveur doit être rendu avec Noto Sans Arabic (pas de tofu)."""
+    from bot.constants import BRAND_NAME, OPTIN_CATEGORIES
+
+    assert "زاك" in BRAND_NAME
+    rendered, script = art.prepare("زاك (pfps)")
+    assert script == "arabic"
+    assert art.is_rtl("زاك")
+    f = art.font(48, "black", "arabic")
+    assert f.getname()[0].startswith("Noto Sans Arabic")
+    # Chaque forme de présentation nécessaire est bien dans la police
+    from fontTools.ttLib import TTFont  # noqa: PLC0415 — dépendance de test optionnelle
+
+    cmap = TTFont(art.FONT_DIR / art._ARABIC_FONTS["black"]).getBestCmap()
+    for ch in rendered.replace(" ", ""):
+        assert ord(ch) in cmap, f"glyphe manquant : {ch!r}"
+    # Le panneau « choisis tes salons » couvre toutes les catégories opt-in
+    assert 5 <= len(OPTIN_CATEGORIES) <= 9
+
+
+def test_channel_picker_view():
+    from bot.constants import OPTIN_CATEGORIES
+    from bot.ui import ChannelPickerView
+
+    view = ChannelPickerView()
+    ids = [item.custom_id for item in view.children]
+    assert len(ids) == len(OPTIN_CATEGORIES) + 1
+    assert {f"pfp_optin_{k}" for k in OPTIN_CATEGORIES} <= set(ids)
+    assert all(item.row <= 4 for item in view.children)
+    assert len(view.children) <= 25
+
+
 def test_gradient_no_banding_artifacts():
     img = art.gradient((256, 256), ["#000000", "#FFFFFF"], angle=45)
     assert img.size == (256, 256)
@@ -152,7 +184,7 @@ def test_all_cogs_load(monkeypatch, tmp_path: Path):
     import main as entry
 
     monkeypatch.setattr(entry.CONFIG.__class__, "data_dir", property(lambda self: tmp_path), raising=False)
-    bot = entry.PFPHaven()
+    bot = entry.PfpBot()
     bot.db = Database(tmp_path / "bot.db")
 
     async def run() -> list[str]:
@@ -163,7 +195,10 @@ def test_all_cogs_load(monkeypatch, tmp_path: Path):
         return names
 
     names = asyncio.run(run())
-    expected = {"pfp", "gallery", "themes", "save", "collection", "build", "help", "profile", "vote", "submit"}
+    expected = {
+        "pfp", "gallery", "themes", "save", "collection", "build", "buildroles",
+        "help", "profile", "vote", "submit",
+    }
     assert expected <= set(names), f"commandes manquantes : {expected - set(names)}"
     assert len(names) >= 30
 
@@ -171,7 +206,7 @@ def test_all_cogs_load(monkeypatch, tmp_path: Path):
 def test_slash_commands_have_descriptions():
     import main as entry
 
-    bot = entry.PFPHaven()
+    bot = entry.PfpBot()
 
     async def run() -> list[discord.app_commands.AppCommand]:
         for cog in ("gallery", "social", "admin", "events", "help"):
@@ -205,6 +240,7 @@ def test_env_example_exists():
     text = (ROOT / ".env.example").read_text()
     assert "DISCORD_TOKEN=" in text
     assert "GUILD_ID=" in text
+    assert "SERVER_NAME=" in text
 
 
 def test_requirements_pinned():

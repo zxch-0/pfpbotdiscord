@@ -1,4 +1,4 @@
-"""Point d'entrée du bot PFP Haven.
+"""Point d'entrée du bot (blueprint « PFP Haven »).
 
 Démarre :
   • un petit serveur HTTP pour le health check Render (`/` et `/health`) ;
@@ -12,6 +12,7 @@ import asyncio
 import logging
 import os
 import sys
+from html import escape as html_escape
 from pathlib import Path
 
 import aiohttp
@@ -39,7 +40,7 @@ log = logging.getLogger("pfp")
 #  Serveur web (health check Render)
 # ─────────────────────────────────────────────────────────────────────────
 class HealthServer:
-    def __init__(self, bot: "PFPHaven") -> None:
+    def __init__(self, bot: "PfpBot") -> None:
         self.bot = bot
         self.runner: web.AppRunner | None = None
 
@@ -66,7 +67,9 @@ class HealthServer:
             await self.runner.cleanup()
 
     async def index(self, request: web.Request) -> web.Response:
-        html = HEALTH_HTML.replace("{{STATUS}}", "en ligne" if self.bot.is_ready() else "démarrage")
+        html = HEALTH_HTML.replace("{{STATUS}}", "en ligne" if self.bot.is_ready() else "démarrage").replace(
+            "{{BRAND}}", html_escape(self.bot.brand)
+        )
         return web.Response(text=html, content_type="text/html")
 
     async def health(self, request: web.Request) -> web.Response:
@@ -92,7 +95,7 @@ class HealthServer:
         raise web.HTTPFound(self.bot.invite_url())
 
     async def banner(self, request: web.Request) -> web.Response:
-        return web.Response(body=art.to_bytes(art.make_banner(960, 540)), content_type="image/png")
+        return web.Response(body=art.to_bytes(art.make_banner(960, 540, title=self.bot.brand)), content_type="image/png")
 
     async def icon(self, request: web.Request) -> web.Response:
         return web.Response(body=art.to_bytes(art.make_icon(512)), content_type="image/png")
@@ -101,7 +104,7 @@ class HealthServer:
 HEALTH_HTML = """<!doctype html>
 <html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PFP Haven · bot</title>
+<title>{{BRAND}} · bot</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -129,7 +132,7 @@ HEALTH_HTML = """<!doctype html>
   footer { margin-top: 22px; color: #64748b; font-size: .78rem; }
 </style></head>
 <body><div class="card">
-  <h1>✦ PFP Haven</h1>
+  <h1>✦ {{BRAND}}</h1>
   <p class="sub">Galerie communautaire de photos de profil</p>
   <div class="status"><span class="dot"></span>{{STATUS}}</div>
   <div class="grid">
@@ -159,7 +162,7 @@ HEALTH_HTML = """<!doctype html>
 # ─────────────────────────────────────────────────────────────────────────
 #  Client
 # ─────────────────────────────────────────────────────────────────────────
-class PFPHaven(commands.Bot):
+class PfpBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.default()
         intents.members = True
@@ -178,6 +181,7 @@ class PFPHaven(commands.Bot):
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
         )
         self.config = CONFIG
+        self.brand = CONFIG.brand
         self.db = Database(CONFIG.db_path)
         self.session: aiohttp.ClientSession | None = None
         self.builder = BlueprintBuilder(self)
@@ -270,11 +274,17 @@ class PFPHaven(commands.Bot):
 
     # ── vues persistantes ────────────────────────────────────────────────
     def register_persistent_views(self) -> None:
-        from bot.ui import RulesView
+        from bot.ui import ChannelPickerView, RulesView
 
         rules = RulesView()
         self.add_view(rules)
         self._views["rules"] = rules
+
+        # « Choisis tes salons » : la vue doit exister avant que Discord n'envoie
+        # les interactions, sinon les boutons restent grisés après un redémarrage.
+        picker = ChannelPickerView()
+        self.add_view(picker)
+        self._views["channels"] = picker
 
     def persistent_view_for(self, kind: str, guild_id: int, channel_id: int) -> discord.ui.View:
         """Vue attachée aux messages d'exemple des galeries (bouton persistant)."""
@@ -388,7 +398,7 @@ async def main() -> None:
         log.error("Astuce Render : ajoute DISCORD_TOKEN dans les variables d'environnement du service.")
         raise SystemExit(1)
 
-    bot = PFPHaven()
+    bot = PfpBot()
     if os.getenv("DEV_DASHBOARD_ONLY", "").strip() in ("1", "true", "oui"):
         # Mode développement : uniquement le tableau de bord (aucune connexion Discord).
         await bot.health.start()

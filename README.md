@@ -1,8 +1,8 @@
-![PFP Haven](docs/banner.png)
+![زاك (pfps)](docs/banner.png)
 
 <div align="center">
 
-# ✦ PFP Haven
+# ✦ زاك (pfps)
 
 **Un bot Discord qui construit un serveur entier dédié aux photos de profil.**
 Galerie décorée, salons en lecture seule, menus de rôles, drops quotidiens, collections personnelles.
@@ -87,7 +87,7 @@ Galerie décorée, salons en lecture seule, menus de rôles, drops quotidiens, c
 
 1. Publie ce dépôt sur GitHub.
 2. Sur [Render](https://dashboard.render.com) → **New +** → **Blueprint** → sélectionne le dépôt.
-3. Render lit `render.yaml` et crée le service `pfp-haven-bot`.
+3. Render lit `render.yaml` et crée le service `zack-pfps-bot`.
 4. Renseigne les variables demandées :
    - `DISCORD_TOKEN` → le token de l'étape 1
    - `GUILD_ID` *(optionnel)* → l'ID de ton serveur (clic droit sur le serveur → *Copier l'identifiant*)
@@ -166,7 +166,7 @@ DEV_DASHBOARD_ONLY=1 DISCORD_TOKEN=x PORT=8080 python main.py
    📢・annonces            staff seul
    🎂・anniv-des-membres
    👋・introductions       membres autorisés (30 s de slowmode)
-   🎨・choisis-tes-salons  menus de rôles self-assignables
+   🎨・choisis-tes-salons  menus de rôles + panneau « choisis tes salons »
 
 🖼️ Galerie — Anime & Manga         5 salons (manga, anime doux, anime sombre, chibi, OC)
 🎨 Galerie — Aesthetic & Vibes     6 salons (nébuleuses, paysages, cosy, gradients, vintage, techwear)
@@ -185,6 +185,20 @@ Le staff (`🔧 Modérateur`, `🛡️ Admin`, `👑 Owner`) et le bot peuvent p
 
 Chaque salon galerie reçoit un message d'introduction + des visuels d'exemple générés
 (`GALLERY_SEED_COUNT=2` par défaut), chacun avec un bouton **« Sauvegarder cette PFP »**.
+
+### 🎛️ « Choisis tes salons »
+
+Les catégories restent **visibles par défaut** : sous le panneau de
+`🎨・choisis-tes-salons`, un bouton par catégorie permet de **masquer** celle qu'on ne
+veut pas voir dans sa barre latérale (re-cliquer la réaffiche, `✨ Tout afficher`
+remet tout à zéro). Aucun contenu n'est supprimé : l'état est porté par un rôle par
+catégorie (`🖼️ Anime & Manga`, `🌈 Couleurs`, `🔊 Vocal`…), sans aucune permission
+spéciale.
+
+`!build` installe ce panneau. Sur un serveur **déjà construit**, `/buildroles`
+(l'équivalent `!buildroles`) crée les rôles et le salon manquants puis republie les
+deux panneaux — utile aussi pour réparer des boutons après un changement de rôle :
+`/setroles #salon` permet de choisir un autre salon d'accueil.
 
 ---
 
@@ -231,7 +245,7 @@ Préfixe `!` **et** commandes slash `/` (mêmes commandes, autocomplétion inclu
 | Commande | Description |
 |---|---|
 | `!profile [@membre]` | Carte de profil stylisée |
-| `!av [@membre] [thème]` | Cadre d'avatar façon PFP Haven |
+| `!av [@membre] [thème]` | Cadre d'avatar prêt pour ta PFP |
 | `!rate [@membre]` | Note une PFP (fun) |
 | `!poll <question>` | Sondage oui/non |
 | `!birthday <jj/mm>` · `!birthdays` · `!resetbirthday` | Anniversaires |
@@ -242,6 +256,8 @@ Préfixe `!` **et** commandes slash `/` (mêmes commandes, autocomplétion inclu
 | Commande | Description |
 |---|---|
 | `!build [confirmer:oui]` | Construit / met à jour tout le serveur |
+| `/buildroles` | Installe le salon « choisis tes salons » (rôles + panneaux) |
+| `/setroles #salon` | Change le salon d'accueil des menus de rôles |
 | `!repair` | Répare les salons manquants |
 | `!refresh` | Republie règles, menu de rôles et aide |
 | `!settings` | Configuration actuelle |
@@ -264,6 +280,7 @@ Toutes les variables sont optionnelles sauf `DISCORD_TOKEN`.
 | Variable | Défaut | Description |
 |---|---|---|
 | `DISCORD_TOKEN` | — | **Obligatoire.** Token du bot |
+| `SERVER_NAME` | `زاك (pfps)` | Nom affiché du serveur (bannière, embeds, cartes). Le nom réel du serveur Discord est utilisé dès que le bot y est connecté |
 | `GUILD_ID` | — | Serveur cible : synchronisation instantanée des slash commandes |
 | `DATA_DIR` | `data` | Dossier SQLite + cache |
 | `LOG_CHANNEL_ID` | — | Salon de logs par défaut (sinon `⚙・logs-bot`) |
@@ -362,7 +379,13 @@ Oui, la base est multi-serveurs. Lance `!build` sur chacun.
 
 ## 📄 Licence
 
-Code sous licence MIT. Les polices **Poppins** sont distribuées avec le projet sous
-licence SIL Open Font License (`assets/fonts/OFL.txt`).
+Code sous licence MIT. Les polices **Poppins** (`assets/fonts/OFL.txt`) et
+**Noto Sans Arabic** (`assets/fonts/OFL-NotoSansArabic.txt`) sont distribuées avec le
+projet sous licence SIL Open Font License.
+
+Le rendu arabe est fait **sans Raqm** : `arabic-reshaper` + `python-bidi` préparent
+le texte (formes contextuelles puis ordre visuel) et les glyphes sont dessinés avec
+Noto Sans Arabic. Le nom `SERVER_NAME` (arabe, latin ou mixte) s'affiche donc
+correctement sur toutes les cartes, l'icône et la bannière, même sur Render.
 
 <div align="center"><sub>Fait avec ✦ pour les chasseurs de belles PFP.</sub></div>

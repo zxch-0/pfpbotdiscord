@@ -1,10 +1,10 @@
 # ─────────────────────────────────────────────────────────────
-#  Render Blueprint · PFP Haven
+#  Render Blueprint · زاك (pfps)
 #  Déploie le bot Discord + son serveur de santé en un clic.
 # ─────────────────────────────────────────────────────────────
 services:
   - type: web
-    name: pfp-haven-bot
+    name: zack-pfps-bot
     runtime: python
     plan: starter          # `free` fonctionne aussi (le bot s'auto-maintient éveillé)
     region: frankfurt
@@ -17,6 +17,8 @@ services:
         sync: false        # secret à renseigner dans le dashboard Render
       - key: GUILD_ID
         sync: false
+      - key: SERVER_NAME
+        value: زاك (pfps)   # nom affiché du serveur (bannières, embeds, cartes)
       - key: DATA_DIR
         value: data
       - key: GALLERY_SEED_COUNT
@@ -28,7 +30,7 @@ services:
       - key: DEV_DASHBOARD_ONLY
         value: "0"
       - key: SELF_PING_URL
-        sync: false        # ex. https://pfp-haven-bot.onrender.com
+        sync: false        # ex. https://zack-pfps-bot.onrender.com
     disk:
       name: pfp-data
       mountPath: /opt/render/project/src/data

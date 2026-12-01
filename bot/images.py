@@ -1,4 +1,9 @@
-"""Cartes générées à la volée : bienvenue, profil, drop, collage."""
+"""Cartes générées à la volée : bienvenue, profil, drop, collage, votes.
+
+Le rendu du texte passe par `art.draw_text` : il choisit la police (Poppins ou
+Noto Arabic) et applique le shaping/bidi nécessaire pour que les noms de
+serveur ou de membres en arabe s'affichent correctement.
+"""
 
 from __future__ import annotations
 
@@ -11,12 +16,10 @@ import aiohttp
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from . import art
+from .config import CONFIG
 
-# ─────────────────────────────────────────────────────────────────────────
-#  Texte
-# ─────────────────────────────────────────────────────────────────────────
-# Les fontes Poppins n'ont pas les glyphes décoratifs : on les retire du rendu
-# image (ils restent utilisés dans les embeds Discord).
+# Les polices Poppins n'ont pas les glyphes décoratifs ni l'arabe : on nettoie
+# les symboles exotiques (ils restent utilisés dans les embeds Discord).
 _SAFE_EXTRA = {
     "·": "·", "•": "•", "—": "—", "«": "«", "»": "»", "…": "…", "€": "€", "&": "&",
     "’": "'", "‘": "'", "“": '"', "”": '"', "–": "-", "×": "x", "→": ">", "★": "*",
@@ -24,10 +27,15 @@ _SAFE_EXTRA = {
 }
 
 
+# ─────────────────────────────────────────────────────────────────────────
+#  Texte
+# ─────────────────────────────────────────────────────────────────────────
 def sanitize(text: str) -> str:
+    """Retire les symboles non rendables (en conservant l'arabe et les accents)."""
     out = []
     for ch in str(text):
-        if ord(ch) < 0x2000:
+        o = ord(ch)
+        if o < 0x2000 or art.is_rtl(ch):
             out.append(ch)
         elif ch in _SAFE_EXTRA:
             out.append(_SAFE_EXTRA[ch])
@@ -36,25 +44,33 @@ def sanitize(text: str) -> str:
     return cleaned or "—"
 
 
+def _font_for(text: str, size: int, weight: str):
+    return art.font(size, weight, "arabic" if art.is_rtl(text) else "latin")
+
+
 def _text_width(draw: ImageDraw.ImageDraw, text: str, f) -> float:
     try:
-        return draw.textlength(text, font=f)
+        return draw.textlength(art.shape_text(text), font=f)
     except Exception:  # pragma: no cover
         return len(text) * f.size * 0.55
 
 
-def wrap(draw: ImageDraw.ImageDraw, text: str, f, max_width: float) -> list[str]:
-    words, lines, cur = text.split(), [], ""
-    for w in words:
-        trial = f"{cur} {w}".strip()
-        if _text_width(draw, trial, f) <= max_width or not cur:
-            cur = trial
-        else:
-            lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    return lines
+def fit_font(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    max_width: float,
+    max_size: int,
+    weight: str = "black",
+    min_size: int = 16,
+) -> object:
+    """Réduit la taille de police jusqu'à ce que le texte tienne dans `max_width`."""
+    size = max_size
+    while size > min_size:
+        f = _font_for(text, size, weight)
+        if _text_width(draw, text, f) <= max_width:
+            return f
+        size -= 2
+    return _font_for(text, min_size, weight)
 
 
 def ellipsize(draw: ImageDraw.ImageDraw, text: str, f, max_width: float) -> str:
@@ -65,12 +81,37 @@ def ellipsize(draw: ImageDraw.ImageDraw, text: str, f, max_width: float) -> str:
     return text + "…"
 
 
-def pill(draw: ImageDraw.ImageDraw, xy: tuple[float, float], text: str, f, fg, bg, pad_x: float = 14, pad_y: float = 6) -> tuple[float, float]:
+def draw_art(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[float, float],
+    text: str,
+    size: int,
+    weight: str = "bold",
+    fill=(248, 250, 252, 255),
+) -> None:
+    """Dessine un texte avec la bonne écriture (latine ou arabe)."""
+    art.draw_text(draw, xy, text, size, weight, fill)
+
+
+def pill(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[float, float],
+    text: str,
+    f,
+    fg,
+    bg,
+    pad_x: float = 14,
+    pad_y: float = 6,
+    max_width: Optional[float] = None,
+) -> tuple[float, float]:
+    if max_width:
+        text = ellipsize(draw, text, f, max_width)
     w = _text_width(draw, text, f)
     x, y = xy
     h = f.size + pad_y * 2
     draw.rounded_rectangle((x, y, x + w + pad_x * 2, y + h), radius=h / 2, fill=bg)
-    draw.text((x + pad_x, y + pad_y - f.size * 0.14), text, font=f, fill=fg)
+    rendered, script = art.prepare(text)
+    draw.text((x + pad_x, y + pad_y - f.size * 0.16), rendered, font=art.font(f.size, "semibold", script), fill=fg)
     return x + w + pad_x * 2, h
 
 
@@ -103,11 +144,12 @@ def welcome_card(
     username: str,
     avatar: Optional[Image.Image],
     member_count: int,
-    guild_name: str = "PFP Haven",
+    guild_name: str = "",
     key: str = "purple",
     channel_count: int = 34,
 ) -> Image.Image:
     W, H = 1024, 512
+    guild_name = sanitize(guild_name) or sanitize(CONFIG.brand)
     bg = art.ambient_base((W, H), ["#0B0A12", "#2A1352", "#7C3AED", "#F472B6"], seed=3, angle=90).convert("RGB")
     d = ImageDraw.Draw(bg, "RGBA")
     art._scatter_sparkles(bg, ["#F8FAFC", "#C4B5FD", "#FDE68A"], 26, 21, (2, 12))
@@ -119,19 +161,18 @@ def welcome_card(
     bg.paste(framed, (W - av_size - 150, (H - framed.height) // 2), framed)
 
     # Texte
-    f_small = art.font(22, "semibold")
-    f_title = art.font(58, "black")
-    f_name = art.font(46, "bold")
-    f_body = art.font(22, "regular")
-
-    d.text((70, 74), "BIENVENUE CHEZ", font=f_small, fill=(196, 181, 253, 235))
+    draw_art(d, (70, 74), "BIENVENUE CHEZ", 22, "semibold", (196, 181, 253, 235))
     art.sparkle(d, 82, 138, 14, (253, 230, 138, 255))
-    d.text((104, 108), "PFP HAVEN", font=f_title, fill=(248, 250, 252, 255))
+    # Nom du serveur : taille adaptée (arabe, latin, un peu long…)
+    f_title = fit_font(d, guild_name, 470, 52, "black")
+    draw_art(d, (104, 100), guild_name, f_title.size, "black", (248, 250, 252, 255))
 
     art.sparkle(d, 88, 226, 13, (253, 230, 138, 255))
-    pill(d, (106, 196), ellipsize(d, sanitize(username), f_name, 470), f_name, (11, 10, 18, 255), (139, 92, 246, 235))
-    d.text((74, 278), "Prends tes rôles, choisis ta galerie et", font=f_body, fill=(226, 232, 240, 220))
-    d.text((74, 310), "trouve la photo de profil parfaite.", font=f_body, fill=(226, 232, 240, 220))
+    safe_name = sanitize(username)
+    f_name = fit_font(d, safe_name, 390, 46, "bold")
+    pill(d, (106, 206), safe_name, f_name, (11, 10, 18, 255), (139, 92, 246, 235), max_width=400)
+    draw_art(d, (74, 278), "Prends tes rôles, choisis ta galerie et", 22, "regular", (226, 232, 240, 220))
+    draw_art(d, (74, 310), "trouve la photo de profil parfaite.", 22, "regular", (226, 232, 240, 220))
 
     x2, _ = pill(d, (72, 366), f"{member_count} MEMBRES", art.font(20, "semibold"), (11, 10, 18, 255), (34, 211, 238, 225))
     pill(d, (x2 + 14, 366), f"{channel_count} SALONS", art.font(20, "semibold"), (11, 10, 18, 255), (244, 114, 182, 225))
@@ -141,7 +182,9 @@ def welcome_card(
         col = art.mix("#22D3EE", "#F472B6", i / 420)
         d.line((72 + i, 432, 72 + i, 436), fill=art.hex_to_rgb(col) + (255,))
     art.sparkle(d, 80, 462, 8, (253, 230, 138, 210))
-    d.text((96, 450), ellipsize(d, sanitize(guild_name), art.font(20, "medium"), 300), font=art.font(20, "medium"), fill=(196, 181, 253, 200))
+    short = sanitize(guild_name)
+    f_footer = _font_for(short, 20, "medium")
+    draw_art(d, (96, 450), ellipsize(d, short, f_footer, 380), 20, "medium", (196, 181, 253, 200))
     return bg.convert("RGB")
 
 
@@ -164,18 +207,28 @@ def profile_card(
     bg.paste(framed, (50, (H - 300) // 2), framed)
 
     left = 400
-    f_label = art.font(20, "semibold")
-    f_name = art.font(52, "black")
-    f_sub = art.font(24, "medium")
-    f_stat = art.font(26, "bold")
 
     art.sparkle(d, left + 10, 88, 9, (253, 230, 138, 240))
-    d.text((left + 30, 74), "CARTE DE PROFIL", font=f_label, fill=(196, 181, 253, 220))
-    d.text((left, 104), ellipsize(d, sanitize(username), f_name, 560), font=f_name, fill=(248, 250, 252, 255))
+    draw_art(d, (left + 30, 74), "CARTE DE PROFIL", 20, "semibold", (196, 181, 253, 220))
+
+    safe_name = sanitize(username)
+    f_name = fit_font(d, safe_name, 560, 52, "black")
+    draw_art(d, (left, 104), safe_name, f_name.size, "black", (248, 250, 252, 255))
+
     if tag:
-        pill(d, (left, 176), ellipsize(d, sanitize(tag), art.font(20, "semibold"), 520), art.font(20, "semibold"), (11, 10, 18, 255), art.hex_to_rgb(art.palette_for(key)[1]) + (240,))
+        safe_tag = sanitize(tag)
+        pill(
+            d,
+            (left, 186),
+            safe_tag,
+            _font_for(safe_tag, 20, "semibold"),
+            (11, 10, 18, 255),
+            art.hex_to_rgb(art.palette_for(key)[1]) + (240,),
+            max_width=520,
+        )
     if subtitle:
-        d.text((left, 224), ellipsize(d, sanitize(subtitle), f_sub, 560), font=f_sub, fill=(226, 232, 240, 210))
+        safe_sub = sanitize(subtitle)
+        draw_art(d, (left, 232), ellipsize(d, safe_sub, _font_for(safe_sub, 24, "medium"), 560), 24, "medium", (226, 232, 240, 210))
 
     # Statistiques en colonnes
     y = 288
@@ -185,8 +238,9 @@ def profile_card(
         bx = left + col * 196
         by = y + row * 96
         d.rounded_rectangle((bx, by, bx + 178, by + 78), radius=16, fill=(11, 10, 18, 150), outline=(255, 255, 255, 26))
-        d.text((bx + 16, by + 14), label.upper(), font=art.font(14, "semibold"), fill=(148, 163, 184, 230))
-        d.text((bx + 16, by + 36), ellipsize(d, sanitize(str(value)), f_stat, 150), font=f_stat, fill=(248, 250, 252, 255))
+        draw_art(d, (bx + 16, by + 14), label.upper(), 14, "semibold", (148, 163, 184, 230))
+        safe_val = sanitize(str(value))
+        draw_art(d, (bx + 16, by + 36), ellipsize(d, safe_val, _font_for(safe_val, 26, "bold"), 150), 26, "bold", (248, 250, 252, 255))
 
     for i in range(520):
         col = art.mix("#22D3EE", "#F472B6", i / 520)
@@ -206,18 +260,34 @@ def drop_card(title: str, pfp: Image.Image, author: str = "", key: str = "drop")
 
     left = 520
     art.sparkle(d, left + 10, 166, 10, (253, 230, 138, 245))
-    d.text((left + 32, 150), "DROP DU JOUR", font=art.font(24, "semibold"), fill=(196, 181, 253, 235))
-    d.text((left, 184), "LA PFP", font=art.font(74, "black"), fill=(248, 250, 252, 255))
-    d.text((left, 262), "DU MOMENT", font=art.font(74, "black"), fill=(244, 114, 182, 255))
+    draw_art(d, (left + 32, 150), "DROP DU JOUR", 24, "semibold", (196, 181, 253, 235))
+    draw_art(d, (left, 184), "LA PFP", 74, "black", (248, 250, 252, 255))
+    draw_art(d, (left, 262), "DU MOMENT", 74, "black", (244, 114, 182, 255))
 
     for i in range(400):
         col = art.mix("#22D3EE", "#F472B6", i / 400)
-        d.line((left, 356 + 0, left + i, 356), fill=art.hex_to_rgb(col) + (255,))
+        d.line((left, 356, left + i, 356), fill=art.hex_to_rgb(col) + (255,))
 
-    d.text((left, 380), ellipsize(d, sanitize(title), art.font(30, "bold"), 430), font=art.font(30, "bold"), fill=(248, 250, 252, 255))
+    safe_title = sanitize(title)
+    draw_art(
+        d,
+        (left, 380),
+        ellipsize(d, safe_title, _font_for(safe_title, 30, "bold"), 430),
+        30,
+        "bold",
+        (248, 250, 252, 255),
+    )
     if author:
-        d.text((left, 428), f"proposée par {ellipsize(d, sanitize(author), art.font(22, 'medium'), 360)}", font=art.font(22, "medium"), fill=(196, 181, 253, 220))
-    d.text((left, 500), "!drop  pour la suivante", font=art.font(20, "medium"), fill=(148, 163, 184, 215))
+        safe_author = sanitize(author)
+        draw_art(
+            d,
+            (left, 428),
+            "proposée par " + ellipsize(d, safe_author, _font_for(safe_author, 22, "medium"), 330),
+            22,
+            "medium",
+            (196, 181, 253, 220),
+        )
+    draw_art(d, (left, 500), "!drop  pour la suivante", 20, "medium", (148, 163, 184, 215))
     return bg.convert("RGB")
 
 
@@ -252,7 +322,7 @@ def candidates_sheet(images_list: Sequence[Image.Image], size: int = 1024, colum
     footer = 46
     canvas = Image.new("RGB", (size, cell + gap * 2 + header + footer), art.hex_to_rgb("#0B0A12"))
     d = ImageDraw.Draw(canvas, "RGBA")
-    d.text((gap + 4, 20), "VOTE · PFP DE LA SEMAINE", font=art.font(30, "bold"), fill=(248, 250, 252, 255))
+    draw_art(d, (gap + 4, 20), "VOTE · PFP DE LA SEMAINE", 30, "bold", (248, 250, 252, 255))
     art.sparkle(d, size - gap - 8, 38, 14, (253, 230, 138, 255))
     for i, im in enumerate(images_list[:columns]):
         x = gap + i * (cell + gap)
@@ -270,7 +340,7 @@ def candidates_sheet(images_list: Sequence[Image.Image], size: int = 1024, colum
         tw = bd.textlength(str(i + 1), font=f)
         bd.text((8 + r - tw / 2, 8 + r - r * 0.62), str(i + 1), font=f, fill=(248, 250, 252, 255))
         canvas.paste(badge, (x, y), badge)
-        d.text((x, y + cell + 10), f"Choix {i + 1}", font=art.font(20, "semibold"), fill=(196, 181, 253, 235))
+        draw_art(d, (x, y + cell + 10), f"Choix {i + 1}", 20, "semibold", (196, 181, 253, 235))
     return canvas
 
 

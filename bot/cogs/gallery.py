@@ -11,6 +11,7 @@ from discord.ext import commands
 
 from .. import art, images
 from ..blueprint import BLUEPRINT
+from ..config import CONFIG
 from ..constants import HEX, LINE
 from ..ui import embed, error, info, success, warning
 
@@ -34,7 +35,7 @@ THEME_LABELS: dict[str, tuple[str, str]] = {
     "yellow": ("💛 Or", "Miel, lumière dorée"),
     "green": ("💚 Menthe", "Forêt, lime, fraîcheur"),
     "blue": ("💙 Océan", "Cobalt, glace, profondeur"),
-    "purple": ("💜 Violet", "Signature de PFP Haven"),
+    "purple": ("💜 Violet", "La signature de la maison"),
     "monochrome": ("🖤 Monochrome", "Noir, blanc, argent"),
     "halloween": ("🎃 Halloween", "Frissons et créatures"),
     "winter": ("🎄 Hiver", "Neige et guirlandes"),
@@ -142,7 +143,7 @@ class Gallery(commands.Cog):
                 return ch
         return None
 
-    def pfp_embed(self, key: str, variant: int, *, suffix: str = "") -> tuple[discord.Embed, discord.File]:
+    def pfp_embed(self, key: str, variant: int, *, suffix: str = "", guild=None) -> tuple[discord.Embed, discord.File]:
         label, desc = THEME_LABELS.get(key, ("🌌 Galerie", ""))
         img = art.make_abstract(1024, key, variant)
         filename = f"pfp_{key}_{variant}.png"
@@ -152,7 +153,7 @@ class Gallery(commands.Cog):
             color=art.palette_for(key)[1],
             image=f"attachment://{filename}",
         )
-        e.set_footer(text="PFP Haven · généré pour toi ✦")
+        e.set_footer(text=f"{CONFIG.display_name(guild)} · généré pour toi ✦")
         return e, discord.File(buf(img), filename=filename)
 
     # ── !pfp ─────────────────────────────────────────────────────────────
@@ -171,7 +172,7 @@ class Gallery(commands.Cog):
             )
             return
         key = key or random.choice(GALLERY_KEYS)
-        e, file = self.pfp_embed(key, random.randint(0, 9999))
+        e, file = self.pfp_embed(key, random.randint(0, 9999), guild=ctx.guild)
         await ctx.reply(embed=e, file=file, mention_author=False)
         if ctx.guild:
             self.db.bump_counter(ctx.guild.id, "pfp_shown")
@@ -252,7 +253,7 @@ class Gallery(commands.Cog):
     @theme_group.command(name="random", description="Un thème au hasard avec une image.")
     async def theme_random(self, ctx: commands.Context) -> None:
         key = random.choice(GALLERY_KEYS)
-        e, file = self.pfp_embed(key, random.randint(0, 9999))
+        e, file = self.pfp_embed(key, random.randint(0, 9999), guild=ctx.guild)
         await ctx.reply(embed=e, file=file, mention_author=False)
 
     @theme_group.command(name="list", description="Liste des thèmes.")
@@ -296,7 +297,7 @@ class Gallery(commands.Cog):
         total = self.db.count_items(g.id)
         collections = self.db.scalar("SELECT COUNT(*) FROM collections WHERE guild_id = ?", (g.id,), 0)
         e = embed(
-            title="📊 Statistiques PFP Haven",
+            title=f"📊 Statistiques {CONFIG.display_name(ctx.guild)}",
             description=f"Voilà l'état de la galerie, {ctx.author.mention} ✦",
             color=HEX["cyan"],
         )
@@ -569,7 +570,7 @@ class Gallery(commands.Cog):
                 pass
         try:
             user = self.bot.get_user(row["user_id"]) or await self.bot.fetch_user(row["user_id"])
-            await user.send(embed=embed("✅ Ta PFP est validée !", "Elle rejoint la galerie de PFP Haven ✦", color=HEX["mint"]))
+            await user.send(embed=embed("✅ Ta PFP est validée !", "Elle rejoint la galerie ✦", color=HEX["mint"]))
         except discord.HTTPException:
             pass
         await ctx.reply(embed=success(f"Proposition `#{identifiant}` validée ✦"), mention_author=False)
@@ -623,7 +624,7 @@ class Gallery(commands.Cog):
         )
         await ctx.reply(embed=e, mention_author=False)
 
-    @commands.hybrid_command(name="av", aliases=["frame"], description="Encadre un avatar façon PFP Haven.")
+    @commands.hybrid_command(name="av", aliases=["frame"], description="Encadre un avatar, prêt pour ta PFP.")
     async def av(self, ctx: commands.Context, membre: Optional[discord.Member] = None, theme: Optional[str] = None) -> None:
         membre = membre or ctx.author  # type: ignore[assignment]
         key = resolve_theme(theme) or random.choice(GALLERY_KEYS)
