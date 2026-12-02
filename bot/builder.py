@@ -24,6 +24,7 @@ from .blueprint import (
     MessageSpec,
     RoleMenuSpec,
     RoleSpec,
+    discord_channel_name,
     load_build,
     resolve_file,
 )
@@ -88,8 +89,8 @@ class BlueprintBuilder:
         await self._settings(guild, spec, role_map, channel_map)
         await self._server(guild, spec)
         await self._emojis(guild, spec)
-        await self._messages(guild, spec)
-        await self._role_menus(guild, spec)
+        await self._messages(guild, spec, channel_map)
+        await self._role_menus(guild, spec, channel_map)
         await self._automod(guild, spec)
         if prune:
             await self._prune(guild, spec)
@@ -124,6 +125,11 @@ class BlueprintBuilder:
             if channel:
                 return channel
         channel = discord.utils.get(guild.channels, name=ref)
+        if channel is None:
+            # Les salons textuels/forums stockent les espaces en U+3164.
+            channel = discord.utils.get(
+                guild.channels, name=discord_channel_name(ref, "text")
+            )
         if channel:
             return channel
         if ref.isdigit():
@@ -234,8 +240,13 @@ class BlueprintBuilder:
         channel = guild.get_channel(int(row["discord_id"])) if row else None
         if isinstance(channel, discord.CategoryChannel):
             channel = None
+        # Les salons textuels et forums ne peuvent pas contenir d'espace
+        # normale : on utilise le remplisseur U+3164, visuellement identique.
+        target_name = discord_channel_name(spec.name, spec.kind)
         if channel is None:
-            channel = discord.utils.get(guild.channels, name=spec.name)
+            channel = discord.utils.get(guild.channels, name=target_name)
+            if channel is None and target_name != spec.name:
+                channel = discord.utils.get(guild.channels, name=spec.name)
             if isinstance(channel, discord.CategoryChannel):
                 channel = None
         overwrites = self._overwrites(guild, spec.permissions, role_map)
@@ -250,7 +261,7 @@ class BlueprintBuilder:
                     )
                     return channel
                 kwargs = {
-                    "name": spec.name,
+                    "name": target_name,
                     "overwrites": overwrites,
                     "reason": "Build custom",
                 }
@@ -275,13 +286,14 @@ class BlueprintBuilder:
         return channel
 
     async def _create_channel(self, guild, category, spec: ChannelSpec, overwrites):
+        name = discord_channel_name(spec.name, spec.kind)
         if spec.kind == "voice":
             return await guild.create_voice_channel(
-                spec.name, category=category, overwrites=overwrites, reason="Build custom"
+                name, category=category, overwrites=overwrites, reason="Build custom"
             )
         if spec.kind == "forum":
             return await guild.create_forum(
-                spec.name,
+                name,
                 category=category,
                 topic=spec.topic or None,
                 overwrites=overwrites,
@@ -291,7 +303,7 @@ class BlueprintBuilder:
                 reason="Build custom",
             )
         return await guild.create_text_channel(
-            spec.name,
+            name,
             category=category,
             topic=spec.topic or None,
             overwrites=overwrites,
@@ -419,12 +431,22 @@ class BlueprintBuilder:
                 self.report.warnings.append(f"Emoji `{emoji_spec.name}` non ajouté ({exc.status}).")
 
     # ── messages custom ──────────────────────────────────────────────────
-    async def _messages(self, guild: discord.Guild, spec: BuildSpec) -> None:
+    async def _messages(
+        self,
+        guild: discord.Guild,
+        spec: BuildSpec,
+        channel_map: dict[str, discord.abc.GuildChannel] | None = None,
+    ) -> None:
         for message_spec in spec.messages:
-            await self._publish_message(guild, message_spec)
+            await self._publish_message(guild, message_spec, channel_map)
 
-    async def _publish_message(self, guild: discord.Guild, spec: MessageSpec) -> None:
-        channel = self._channel_by_ref(guild, spec.channel)
+    async def _publish_message(
+        self,
+        guild: discord.Guild,
+        spec: MessageSpec,
+        channel_map: dict[str, discord.abc.GuildChannel] | None = None,
+    ) -> None:
+        channel = (channel_map or {}).get(spec.channel) or self._channel_by_ref(guild, spec.channel)
         if not isinstance(channel, (discord.TextChannel, discord.Thread)):
             self.report.warnings.append(f"Message `{spec.key}` : salon `{spec.channel}` introuvable.")
             return
@@ -494,12 +516,22 @@ class BlueprintBuilder:
         self.db.delete_build_object(guild.id, kind, key)
 
     # ── menus de rôles custom ────────────────────────────────────────────
-    async def _role_menus(self, guild: discord.Guild, spec: BuildSpec) -> None:
+    async def _role_menus(
+        self,
+        guild: discord.Guild,
+        spec: BuildSpec,
+        channel_map: dict[str, discord.abc.GuildChannel] | None = None,
+    ) -> None:
         for menu in spec.role_menus:
-            await self._publish_role_menu(guild, menu)
+            await self._publish_role_menu(guild, menu, channel_map)
 
-    async def _publish_role_menu(self, guild: discord.Guild, menu: RoleMenuSpec) -> None:
-        channel = self._channel_by_ref(guild, menu.channel)
+    async def _publish_role_menu(
+        self,
+        guild: discord.Guild,
+        menu: RoleMenuSpec,
+        channel_map: dict[str, discord.abc.GuildChannel] | None = None,
+    ) -> None:
+        channel = (channel_map or {}).get(menu.channel) or self._channel_by_ref(guild, menu.channel)
         if not isinstance(channel, (discord.TextChannel, discord.Thread)):
             self.report.warnings.append(f"Menu `{menu.key}` : salon `{menu.channel}` introuvable.")
             return

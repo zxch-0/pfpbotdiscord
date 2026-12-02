@@ -35,6 +35,23 @@ def slugify(value: str, fallback: str = "item") -> str:
     return value[:48] or fallback
 
 
+# Discord remplace les espaces U+0020 par des tirets dans les salons textuels
+# et les forums. Le caractère U+3164 (remplisseur hangûl) a exactement le même
+# rendu visuel mais n'est pas un espace Unicode : il est conservé tel quel.
+SPACE_FILLER = "ㅤ"
+
+
+def discord_channel_name(name: str, kind: str = "text") -> str:
+    """Nom réellement utilisable sur Discord pour un salon du build.
+
+    Catégories et salons vocaux gardent les espaces ; salons textuels et
+    forums utilisent ``ㅤ`` (U+3164) pour conserver le design avec espaces.
+    """
+    if kind in ("text", "forum"):
+        return str(name).replace(" ", SPACE_FILLER)
+    return str(name)
+
+
 def _as_dict(value: Any, where: str) -> dict:
     if value is None:
         return {}

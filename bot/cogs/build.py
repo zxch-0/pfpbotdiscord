@@ -15,7 +15,9 @@ import discord
 from discord.ext import commands
 from PIL import Image
 
+from .. import autobuild
 from .. import build_editor as editor
+from .. import preset
 from ..blueprint import (
     BuildError,
     build_assets_dir,
@@ -221,6 +223,9 @@ class Build(commands.Cog):
             )
             return
         self.db.delete_build(ctx.guild.id)
+        # Un reset est un choix explicite : l'installation automatique ne doit
+        # pas recréer le build au prochain redémarrage.
+        autobuild.mark_done(self.db, ctx.guild.id)
         deleted = 0
         if supprimer:
             builder = self.bot.builder.__class__(self.bot)
@@ -1067,6 +1072,90 @@ class Build(commands.Cog):
         ]
         await ctx.reply(
             embed=embed("🛡️ AutoMod du build", "\n".join(lines)[:4000], color=HEX["violet"]),
+            mention_author=False,
+        )
+
+
+    # ── build automatique ────────────────────────────────────────────────
+    async def _autobuild_install(self, ctx: commands.Context, *, confirmer: bool) -> None:
+        if self.db.get_build(ctx.guild.id) and not confirmer:
+            await ctx.reply(
+                embed=warning(
+                    "Un build existe déjà sur ce serveur.\n"
+                    "L'installer va remplacer la configuration par le build automatique "
+                    f"**{preset.styled('📕', 'Règles')}**.\n"
+                    f"{LINE}\nRelance avec `confirmer:oui` pour confirmer."
+                ),
+                mention_author=False,
+            )
+            return
+        await ctx.defer()
+        autobuild.set_enabled(self.db, ctx.guild.id, True)
+        ok = await autobuild.install(self.bot, ctx.guild, force=True)
+        if not ok:
+            await ctx.reply(
+                embed=error(
+                    "Le build automatique n'a pas pu être installé. "
+                    "Vérifie que le bot a la permission Administrateur."
+                ),
+                mention_author=False,
+            )
+            return
+        spec = parse_build(self._data(ctx.guild.id))
+        await ctx.reply(
+            embed=success(
+                f"Build automatique installé.\n{spec.summary()}\n{LINE}\n"
+                "Les salons PFP ne sont pas créés : occupe-t'en quand tu veux."
+            ),
+            mention_author=False,
+        )
+
+    @commands.hybrid_group(
+        name="autobuild",
+        description="Gère le build automatique (design .ᐟ.ᐟ | …).",
+        invoke_without_command=True,
+    )
+    @discord.app_commands.describe(confirmer="Oui pour installer le build automatique")
+    async def autobuild_cmd(self, ctx: commands.Context, confirmer: bool = False) -> None:
+        if ctx.invoked_subcommand is not None:
+            return
+        await self._autobuild_install(ctx, confirmer=confirmer)
+
+    @autobuild_cmd.command(name="install", description="Installe le build automatique (design .ᐟ.ᐟ | …).")
+    @discord.app_commands.describe(confirmer="Oui pour écraser la configuration actuelle")
+    async def autobuild_install(self, ctx: commands.Context, confirmer: bool = False) -> None:
+        await self._autobuild_install(ctx, confirmer=confirmer)
+
+    @autobuild_cmd.command(name="on", description="Active le build automatique à la prochaine arrivée.")
+    async def autobuild_on(self, ctx: commands.Context) -> None:
+        autobuild.set_enabled(self.db, ctx.guild.id, True)
+        await ctx.reply(
+            embed=success("Build automatique activé pour ce serveur."),
+            mention_author=False,
+        )
+
+    @autobuild_cmd.command(name="off", description="Désactive le build automatique.")
+    async def autobuild_off(self, ctx: commands.Context) -> None:
+        autobuild.set_enabled(self.db, ctx.guild.id, False)
+        await ctx.reply(
+            embed=success("Build automatique désactivé pour ce serveur."),
+            mention_author=False,
+        )
+
+    @autobuild_cmd.command(name="show", description="Affiche les salons du build automatique.")
+    async def autobuild_show(self, ctx: commands.Context) -> None:
+        spec = parse_build(preset.build_preset())
+        lines = []
+        for cat in spec.categories:
+            names = "\n".join(f"• {c.name}" for c in cat.channels)
+            lines.append(f"**{cat.name}**\n{names}")
+        await ctx.reply(
+            embed=embed(
+                title="🏗️ Build automatique",
+                description="\n\n".join(lines)[:4000],
+                color=HEX["violet"],
+                footer="Aucun salon PFP · design .ᐟ.ᐟ | …",
+            ),
             mention_author=False,
         )
 

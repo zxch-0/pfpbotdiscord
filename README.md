@@ -5,7 +5,7 @@
 **Un bot Discord 100 % custom : tu définis ton serveur avec des commandes,
 et toutes les images viennent de toi.**
 
-Aucun build imposé · aucun visuel généré par IA · aucune action automatique.
+Build automatique au design `.ᐟ.ᐟ | 📕𝕽è𝖌𝖑𝖊𝖘` · aucun visuel généré par IA · salons PFP laissés à ta main.
 
 `Python 3.11` · `discord.py 2.x` · `Pillow` · `SQLite` · `Render Blueprint`
 
@@ -17,10 +17,11 @@ Aucun build imposé · aucun visuel généré par IA · aucune action automatiqu
 
 | | |
 |---|---|
-| 🏗️ **Build custom par commandes** | Rôles, catégories, salons, permissions, messages, menus de rôles, emojis et AutoMod se configurent **directement dans Discord** avec `!build ...`. Rien n'est créé sans ta configuration. |
+| 🏗️ **Build automatique** | Dès qu'il rejoint un serveur, le bot crée la structure (rôles, catégories, salons, permissions, messages, menu de rôles, AutoMod) avec le design `.ᐟ.ᐟ | 📕𝕽è𝖌𝖑𝖊𝖘`. Aucune commande à taper. Les salons PFP ne sont **pas** créés. |
+| 🎛️ **Build modifiable par commandes** | Le build installé reste un build classique : `!build ...` pour ajouter/modifier, `!build apply` pour appliquer, `!autobuild off` pour désactiver l'installation automatique. |
 | 🔁 **Modifiable à tout moment** | Chaque élément a une clé stable. Tu changes un nom, un sujet, une permission ou un rôle puis `!build apply` : le bot met à jour l'existant au lieu de dupliquer. `!build prune` supprime ce que tu as retiré. |
 | 🖼️ **Images 100 % importées** | `!import` ajoute tes propres visuels à la bibliothèque. `!pfp`, `!gallery`, `!daily`, `!drop`, `!vote` et `!post` utilisent **uniquement** ces images. Aucun visuel d'exemple n'est généré. |
-| 🚫 **Zéro automatique** | Pas de drop programmé, pas d'anniversaire annoncé, pas de bienvenue automatique, pas de logs automatiques, pas d'icône/bannière/emoji générés. Le bot ne fait que ce que tu lui demandes. |
+| 🚫 **Zéro action non voulue** | Le build est automatique, mais ensuite le bot n'agit que sur commande : pas de drop programmé, pas de bienvenue automatique, pas de logs automatiques, pas d'icône/bannière/emoji générés. |
 | 💎 **Collections** | Chaque membre sauvegarde ses PFP (`!save`, bouton 💎), les retrouve (`!collection`) et génère un mood board (`!showcase`). |
 | 📥 **Contributions** | Les membres proposent (`!submit`), le staff valide (`!pending`, `!approve`, `!reject`) et la communauté vote (`!vote`) avec tes images. |
 | 🛡️ **Modération** | Avertissements persistants, mute/unmute, purge, lock. Les logs ne partent que si tu configures un salon. |
@@ -60,11 +61,25 @@ Health Check  : /health
 > 💾 **Persistance** : `render.yaml` monte un disque sur `data/` (base SQLite,
 > images importées et fichiers du build).
 
-### 3. Construire ton serveur
+### 3. Le serveur se construit tout seul
 
-Tout se fait dans Discord, en administrateur. Le bot ne propose **aucun contenu
-par défaut** : tu crées tes rôles, tes salons, tes textes et tes images, puis tu
-appliques.
+Dès que le bot rejoint ton serveur (ou au premier démarrage s'il y est déjà),
+il installe automatiquement le build : rôles, catégories, salons, permissions,
+règlement avec bouton d'acceptation, menu de notifications et règles AutoMod.
+
+Le design reprend exactement le modèle demandé :
+
+```text
+.ᐟ.ᐟ | 📕𝕽è𝖌𝖑𝖊𝖘
+.ᐟ.ᐟ | 📢𝕬𝖓𝖓𝖔𝖓𝖈𝖊𝖘
+.ᐟ.ᐟ | 💬𝕲é𝖓é𝖗𝖆𝖑
+.ᐟ.ᐟ | 🔊𝕾𝖆𝖑𝖔𝖓 𝖛𝖔𝖈𝖆𝖑
+```
+
+**Aucun salon PFP/galerie n'est créé** : tu t'en occupes toi-même.
+
+Tu peux ensuite tout modifier depuis Discord, en administrateur, avec les
+commandes `!build ...` puis `!build apply`.
 
 ```text
 !build role add <nom> [#couleur] [permissions]
@@ -90,6 +105,7 @@ existent aussi en slash (`/build ...`).
 
 | Commande | Description |
 |---|---|
+| `!autobuild` | Installe le build automatique (ou `!autobuild install`, `on`, `off`, `show`) |
 | `!build show` | Affiche la configuration (rôles, salons, réglages) |
 | `!build apply confirmer:oui` | Crée/met à jour le serveur selon ta configuration |
 | `!build prune confirmer:oui` | Applique **et supprime** les objets retirés de la configuration |
@@ -260,6 +276,8 @@ bot/
   config.py             lecture du .env
   constants.py          palette et décorations (aucun nom de salon/rôle imposé)
   blueprint.py          schéma + validation du build custom (stocké en base)
+  preset.py             build automatique au design `.ᐟ.ᐟ | 📕𝕽è𝖌𝖑𝖊𝖘` (sans PFP)
+  autobuild.py          installation automatique à l'arrivée et au démarrage
   build_editor.py       manipulation du build par les commandes
   builder.py            applique le build sur Discord (idempotent)
   assets.py             bibliothèque d'images importées
@@ -276,9 +294,10 @@ bot/
 tests/test_smoke.py     tests sans token : build, base, assets, images, cogs
 ```
 
-**Aucun événement automatique** : le bot ne réagit qu'aux commandes. Les seules
-tâches de fond sont le keep-alive HTTP (optionnel) et la synchro des commandes
-slash.
+**Événements automatiques** : le build s'installe à l'arrivée du bot sur un
+serveur et au démarrage pour les serveurs sans configuration (une seule fois).
+Ensuite, le bot ne réagit qu'aux commandes. Les autres tâches de fond sont le
+keep-alive HTTP (optionnel) et la synchro des commandes slash.
 
 **Idempotence** : chaque rôle/salon/message du build a une clé stable. Le builder
 retrouve l'objet Discord correspondant et le met à jour. `!build prune` supprime
@@ -296,6 +315,7 @@ pytest -q
 Les tests vérifient sans token Discord :
 
 - la validation et la persistance du build custom ;
+- le build automatique (design, absence de salons PFP, installation unique) ;
 - la base SQLite (réglages, assets, collections, avertissements…) ;
 - l'import d'images (et le rejet des fichiers non-images) ;
 - le rendu des cartes (aucun moteur de PFP générée) ;
@@ -306,9 +326,13 @@ Les tests vérifient sans token Discord :
 
 ## ❓ FAQ
 
-**Le bot ne crée rien ?**
-C'est normal : il n'a aucun build par défaut. Configure avec `!build ...` puis
-`!build apply confirmer:oui`.
+**Le bot n'a rien créé à son arrivée ?**
+Il lui faut la permission **Administrateur** (ou « Gérer les salons » + « Gérer
+les rôles »). Vérifie aussi `!autobuild show` puis force l'installation avec
+`!autobuild install confirmer:oui`.
+
+**Comment désactiver l'installation automatique ?**
+`!autobuild off` (et `!autobuild on` pour la réactiver).
 
 **Comment changer un salon ou un rôle ?**
 `!build channel edit`, `!build role edit`, etc., puis `!build apply`. La clé
