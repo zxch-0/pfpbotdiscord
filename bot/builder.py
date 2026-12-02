@@ -1,41 +1,40 @@
-"""Construction et réparation du serveur (blueprint « PFP Haven »).
+"""Application du build custom sur un serveur Discord.
 
-Le builder est **idempotent** : relancer `!build` ne duplique rien, il complète
-ce qui manque et met à jour les permissions. Chaque étape est indépendante pour
-qu'une erreur ponctuelle (permission manquante, limite Discord…) n'empêche pas
-le reste de se construire.
+Le builder ne fait **rien par défaut** : il applique uniquement la configuration
+construite avec les commandes `!build ...` (stockée en base). Il est idempotent :
+les objets sont retrouvés par leur clé stable, renommés/mis à jour si besoin.
 """
 
 from __future__ import annotations
 
-import asyncio
 import io
 import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
+import aiohttp
 import discord
 
-from . import art, images
-from .blueprint import BLUEPRINT, STYLE_ROLES, ChannelSpec
-from .constants import (
-    ADMIN_ROLE_NAME,
-    ARTIST_ROLE_NAME,
-    CURATOR_ROLE_NAME,
-    CUSTOM_EMOJIS,
-    DEFAULT_COLOR,
-    DROP_CHANNEL,
-    OPTIN_CATEGORIES,
-    ROLE_CHANNEL,
-    HEX,
-    LINE,
-    MEMBER_ROLE_NAME,
-    MOD_ROLE_NAME,
-    STAFF_ROLE_NAME,
+from . import assets as asset_lib
+from .blueprint import (
+    AutomodSpec,
+    BuildError,
+    BuildSpec,
+    ChannelSpec,
+    MessageSpec,
+    RoleMenuSpec,
+    RoleSpec,
+    load_build,
+    resolve_file,
 )
-from .ui import ChannelPickerView, RolesView, RulesView, channel_picker_embed, embed, optin_role_name
+from .ui import BuildButtonView, embed
 
 log = logging.getLogger("pfp.builder")
+
+
+def build_button_id(guild_id: int, key: str) -> str:
+    """custom_id stable d'un bouton de message du build."""
+    return f"pfp_msg_{guild_id}_{key}"[:100]
 
 
 @dataclass
@@ -43,8 +42,10 @@ class BuildReport:
     roles: int = 0
     categories: int = 0
     channels: int = 0
-    seeded: int = 0
+    messages: int = 0
     emojis: int = 0
+    automod: int = 0
+    pruned: int = 0
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -53,107 +54,15 @@ class BuildReport:
             f"**{self.roles}** rôles",
             f"**{self.categories}** catégories",
             f"**{self.channels}** salons",
-            f"**{self.seeded}** visuels de galerie",
+            f"**{self.messages}** messages",
             f"**{self.emojis}** emojis",
+            f"**{self.automod}** règles AutoMod",
         ]
+        if self.pruned:
+            parts.append(f"**{self.pruned}** supprimés")
         return " · ".join(parts)
 
 
-# ─────────────────────────────────────────────────────────────────────────
-#  Permissions
-# ─────────────────────────────────────────────────────────────────────────
-def _overwrites(
-    guild: discord.Guild,
-    bot: discord.Member,
-    spec: ChannelSpec,
-    staff_role: Optional[discord.Role],
-    member_role: Optional[discord.Role],
-    muted_role: Optional[discord.Role] = None,
-) -> dict:
-    """Permissions d'un salon selon le blueprint."""
-    ow: dict = {}
-    everyone = guild.default_role
-
-    # 1. Visibilité de base
-    ow[everyone] = discord.PermissionOverwrite(
-        view_channel=(spec.mode == "public"),
-        read_message_history=(spec.mode == "public"),
-        send_messages=False,
-        create_public_threads=False,
-        create_private_threads=False,
-        add_reactions=True,
-        attach_files=False,
-        embed_links=False,
-        use_application_commands=True,
-    )
-
-    # 2. Écriture
-    if spec.write == "everyone":
-        ow[everyone] = discord.PermissionOverwrite(
-            view_channel=(spec.mode == "public"),
-            send_messages=True,
-            create_public_threads=True,
-            create_private_threads=False,
-            add_reactions=True,
-            attach_files=True,
-            embed_links=True,
-            read_message_history=True,
-            use_application_commands=True,
-        )
-        if muted_role:
-            ow[muted_role] = discord.PermissionOverwrite(send_messages=False, add_reactions=False)
-    elif spec.write == "nobody":
-        ow[everyone] = discord.PermissionOverwrite(
-            view_channel=True, send_messages=False, add_reactions=False, read_message_history=True
-        )
-
-    if member_role:
-        ow[member_role] = discord.PermissionOverwrite(
-            view_channel=(spec.mode == "public"),
-            send_messages=(spec.write == "everyone"),
-            read_message_history=True,
-        )
-
-    if staff_role:
-        ow[staff_role] = discord.PermissionOverwrite(
-            view_channel=True,
-            send_messages=True,
-            manage_messages=True,
-            create_public_threads=True,
-            create_private_threads=True,
-            attach_files=True,
-            embed_links=True,
-            add_reactions=True,
-            read_message_history=True,
-            manage_threads=True,
-        )
-
-    if spec.mode in ("staff", "admin"):
-        admin_role = discord.utils.get(guild.roles, name=ADMIN_ROLE_NAME)
-        if admin_role:
-            ow[admin_role] = discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, manage_channels=True, manage_messages=True
-            )
-
-    ow[bot] = discord.PermissionOverwrite(
-        view_channel=True,
-        send_messages=True,
-        manage_messages=True,
-        manage_channels=True,
-        create_public_threads=True,
-        create_private_threads=True,
-        manage_threads=True,
-        embed_links=True,
-        attach_files=True,
-        add_reactions=True,
-        read_message_history=True,
-    )
-    return ow
-
-
-# ─────────────────────────────────────────────────────────────────────────
-#  Builder
-# ─────────────────────────────────────────────────────────────────────────
 class BlueprintBuilder:
     def __init__(self, bot) -> None:  # noqa: ANN001 — évite l'import circulaire
         self.bot = bot
@@ -162,709 +71,645 @@ class BlueprintBuilder:
 
     @property
     def brand(self) -> str:
-        """Nom affiché du serveur (nom réel si dispo, sinon SERVER_NAME)."""
         return self.bot.brand
 
-    async def run(self, guild: discord.Guild) -> BuildReport:
+    # ── point d'entrée ───────────────────────────────────────────────────
+    async def run(self, guild: discord.Guild, *, prune: bool = False) -> BuildReport:
         self.report = BuildReport()
-        me = guild.me or guild.get_member(self.bot.user.id)  # type: ignore[union-attr]
-        if me is None:
-            raise RuntimeError("Le bot n'est pas membre du serveur.")
+        spec = load_build(self.db, guild.id)
+        if spec is None:
+            raise BuildError(
+                "Aucun build configuré. Utilise les commandes `!build ...` "
+                "(rôles, salons, messages…) puis `!build apply`."
+            )
 
-        await self._branding(guild)
-        owner, admin, mod, member, muted = await self._roles(guild)
-        staff_role = mod or admin
-        self.db.set_setting(
-            guild.id,
-            member_role=member.id if member else None,
-            staff_role=staff_role.id if staff_role else None,
-        )
+        role_map = await self._roles(guild, spec)
+        channel_map = await self._categories_and_channels(guild, spec, role_map)
+        await self._settings(guild, spec, role_map, channel_map)
+        await self._server(guild, spec)
+        await self._emojis(guild, spec)
+        await self._messages(guild, spec)
+        await self._role_menus(guild, spec)
+        await self._automod(guild, spec)
+        if prune:
+            await self._prune(guild, spec)
 
-        existing = {c.name: c for c in guild.channels}
-        cats: dict[str, discord.CategoryChannel] = {
-            name: ch for name, ch in existing.items() if isinstance(ch, discord.CategoryChannel)
-        }
-
-        channel_map: dict[str, discord.abc.GuildChannel] = {}
-        for cat_spec in BLUEPRINT:
-            category = cats.get(cat_spec.name)
-            try:
-                if category is None:
-                    category = await guild.create_category(
-                        cat_spec.name,
-                        overwrites=self._category_overwrites(
-                            guild, me, cat_spec.mode, staff_role,
-                            any(c.write == "everyone" for c in cat_spec.channels),
-                        ),
-                        reason="Construction du blueprint",
-                    )
-                    self.report.categories += 1
-                    cats[cat_spec.name] = category
-                for ch_spec in cat_spec.channels:
-                    ch = existing.get(ch_spec.name)
-                    if ch is None or isinstance(ch, discord.CategoryChannel):
-                        ch = await self._create_channel(guild, me, category, ch_spec, staff_role, member, muted)
-                        self.report.channels += 1
-                    else:
-                        await self._update_channel(ch, ch_spec, guild, me, staff_role, member, muted)
-                    channel_map[ch_spec.name] = ch
-            except discord.Forbidden:
-                self.report.errors.append(f"Permissions insuffisantes pour **{cat_spec.name}**.")
-            except discord.HTTPException as exc:
-                self.report.errors.append(f"Erreur Discord sur **{cat_spec.name}** : {exc.text}")
-            await asyncio.sleep(0.25)
-
-        # Les salons hors blueprint ne sont jamais touchés : on n'écrase pas
-        # l'existant d'un serveur déjà en place.
-        self._store_channels(guild, channel_map)
-        await self._guild_settings(guild, channel_map, member)
-        await self._refresh_channels(guild, channel_map)
-        await self._emojis(guild)
-        await self._seed_galleries(guild, channel_map)
-        await self._anchors(guild, channel_map, member)
-        await self._automod(guild, staff_role)
         row = self.db.get_guild(guild.id)
         version = int((row["build_version"] if row else 0) or 0) + 1
         self.db.set_setting(guild.id, build_version=version)
         return self.report
 
-    async def _guild_settings(self, guild: discord.Guild, channel_map: dict, member_role) -> None:
-        rules = next((ch for name, ch in channel_map.items() if "règles" in name), None)
-        announce = next((ch for name, ch in channel_map.items() if "annonces" in name), None)
-        mod_role = discord.utils.get(guild.roles, name=MOD_ROLE_NAME)
-        kwargs: dict = {}
-        if isinstance(rules, discord.TextChannel):
-            kwargs["rules_channel"] = rules
-        if isinstance(announce, discord.TextChannel):
-            kwargs["public_updates_channel"] = announce
-        if mod_role:
-            kwargs["safety_alerts_channel"] = announce if isinstance(announce, discord.TextChannel) else None
-        try:
-            await guild.edit(
-                name=guild.name,
-                description=f"✦ {self.brand} · galerie communautaire de photos de profil ✦",
-                default_notifications=discord.NotificationLevel.only_mentions,
-                **{k: v for k, v in kwargs.items() if v is not None},
-            )
-        except discord.HTTPException:
-            self.report.warnings.append("Description du serveur non modifiée.")
+    # ── résolution des références ────────────────────────────────────────
+    def _role_by_ref(self, guild: discord.Guild, ref: str, role_map: dict[str, discord.Role]):
+        if not ref:
+            return None
+        if ref in role_map:
+            return role_map[ref]
+        role = discord.utils.get(guild.roles, name=ref)
+        if role:
+            return role
+        if ref.isdigit():
+            return guild.get_role(int(ref))
+        row = self.db.get_build_object(guild.id, "role", ref)
+        if row:
+            return guild.get_role(int(row["discord_id"]))
+        return None
 
-        # Onboarding : 3 questions rapides à l'arrivée (nécessite un serveur communautaire).
-        style_roles = [
-            discord.utils.get(guild.roles, name=name)
-            for name in ("🌸 Anime", "🖤 Dark", "☁️ Pastel", "🎮 Gaming", "🌈 Colors")
-        ]
-        style_roles = [r for r in style_roles if r]
-        rules = next((ch for name, ch in channel_map.items() if "règles" in name), None)
-        guild_default = next((ch for name, ch in channel_map.items() if "général" in name), None)
-        try:
-            prompts = []
-            if style_roles:
-                prompts.append(
-                    discord.OnboardingPrompt(
-                        type=discord.OnboardingPromptType.multiple_choice,
-                        title="Quel style de PFP te ressemble ?",
-                        options=[
-                            discord.OnboardingPromptOption(title=r.name, roles=[r], emoji=None) for r in style_roles
-                        ],
-                        single_select=False,
-                        required=False,
-                        in_onboarding=True,
-                    )
-                )
-            if prompts:
-                await guild.edit_onboarding(
-                    prompts=prompts,
-                    default_channels=[c for c in (rules, guild_default) if isinstance(c, discord.TextChannel)],
-                    enabled=True,
-                    mode=discord.OnboardingMode.onboarding_default,
-                )
-        except (discord.HTTPException, AttributeError, TypeError):
-            # Onboarding réservé aux serveurs communautaires : on ignore silencieusement.
-            pass
+    def _channel_by_ref(self, guild: discord.Guild, ref: str):
+        if not ref:
+            return None
+        row = self.db.get_build_object(guild.id, "channel", ref)
+        if row:
+            channel = guild.get_channel(int(row["discord_id"]))
+            if channel:
+                return channel
+        channel = discord.utils.get(guild.channels, name=ref)
+        if channel:
+            return channel
+        if ref.isdigit():
+            return guild.get_channel(int(ref))
+        return None
 
-    # ── identité du serveur ──────────────────────────────────────────────
-    async def _branding(self, guild: discord.Guild) -> None:
-        try:
-            icon = art.make_icon(512)
-            banner = art.make_banner(960, 540, title=self.brand)
-            await guild.edit(
-                icon=art.to_bytes(icon),
-                banner=art.to_bytes(banner),
-                reason=f"Identité visuelle — {self.brand}",
-            )
-        except (discord.HTTPException, discord.InvalidArgument):
-            self.report.warnings.append("Impossible de définir l'icône/bannière (boost niveau 2 requis pour la bannière).")
+    def _overwrites(self, guild: discord.Guild, permissions: dict, role_map: dict[str, discord.Role]):
+        overwrites: dict = {}
+        for target, values in permissions.items():
+            if target == "@everyone":
+                obj = guild.default_role
+            else:
+                obj = self._role_by_ref(guild, target, role_map)
+            if obj is None:
+                self.report.warnings.append(f"Permissions : cible `{target}` introuvable.")
+                continue
+            overwrites[obj] = discord.PermissionOverwrite(**values)
+        return overwrites
 
     # ── rôles ────────────────────────────────────────────────────────────
-    async def _roles(self, guild: discord.Guild):
-        def get(name: str) -> Optional[discord.Role]:
-            return discord.utils.get(guild.roles, name=name)
+    async def _roles(self, guild: discord.Guild, spec: BuildSpec) -> dict[str, discord.Role]:
+        role_map: dict[str, discord.Role] = {}
+        for role_spec in spec.roles:
+            role = await self._sync_role(guild, role_spec)
+            if role:
+                role_map[role_spec.key] = role
+        return role_map
 
-        async def ensure(
-            name: str,
-            *,
-            colour: str,
-            perms: discord.Permissions,
-            hoist: bool = True,
-            mentionable: bool = True,
-        ) -> Optional[discord.Role]:
-            role = get(name)
-            try:
-                if role is None:
-                    role = await guild.create_role(
-                        name=name,
-                        colour=discord.Colour.from_str(colour),
-                        permissions=perms,
-                        hoist=hoist,
-                        mentionable=mentionable,
-                        reason="Construction du blueprint",
-                    )
-                    self.report.roles += 1
-                    return role
-                kwargs = {"colour": discord.Colour.from_str(colour), "hoist": hoist, "mentionable": mentionable}
+    async def _sync_role(self, guild: discord.Guild, spec: RoleSpec) -> Optional[discord.Role]:
+        row = self.db.get_build_object(guild.id, "role", spec.key)
+        role = guild.get_role(int(row["discord_id"])) if row else None
+        if role is None:
+            role = discord.utils.get(guild.roles, name=spec.name)
+        perms = discord.Permissions(**{name: True for name in spec.permissions})
+        colour = _colour(spec.color)
+        try:
+            if role is None:
+                role = await guild.create_role(
+                    name=spec.name,
+                    colour=colour,
+                    permissions=perms,
+                    hoist=spec.hoist,
+                    mentionable=spec.mentionable,
+                    reason="Build custom",
+                )
+                self.report.roles += 1
+            else:
+                kwargs = {
+                    "name": spec.name,
+                    "colour": colour,
+                    "hoist": spec.hoist,
+                    "mentionable": spec.mentionable,
+                }
                 if not role.managed and role != guild.default_role:
                     kwargs["permissions"] = perms
-                await role.edit(**kwargs)
-                return role
-            except discord.HTTPException as exc:
-                self.report.warnings.append(f"Rôle {name} non modifié ({exc.status}).")
-                return role
+                await role.edit(**kwargs, reason="Build custom")
+            self.db.set_build_object(guild.id, "role", spec.key, role.id)
+            return role
+        except discord.Forbidden:
+            self.report.errors.append(f"Rôle **{spec.name}** : permissions insuffisantes.")
+        except discord.HTTPException as exc:
+            self.report.warnings.append(f"Rôle **{spec.name}** non appliqué ({exc.status}).")
+        return role
 
-        owner = get(STAFF_ROLE_NAME)
-        if owner is None:
-            owner = await ensure(
-                STAFF_ROLE_NAME, colour=HEX["amber"], perms=discord.Permissions(administrator=True)
-            )
-        admin = await ensure(ADMIN_ROLE_NAME, colour=HEX["rose"], perms=discord.Permissions(administrator=True))
-        mod = await ensure(
-            MOD_ROLE_NAME,
-            colour=HEX["cyan"],
-            perms=discord.Permissions(
-                send_messages=True,
-                manage_messages=True,
-                kick_members=True,
-                moderate_members=True,
-                manage_threads=True,
-                view_audit_log=True,
-                deafen_members=True,
-                move_members=True,
-                read_message_history=True,
-            ),
-        )
-        member = await ensure(
-            MEMBER_ROLE_NAME,
-            colour=HEX["lilac"],
-            perms=discord.Permissions(
-                send_messages=True,
-                read_message_history=True,
-                add_reactions=True,
-                connect=True,
-                speak=True,
-                use_application_commands=True,
-                change_nickname=True,
-                attach_files=True,
-                embed_links=True,
-            ),
-            hoist=False,
-            mentionable=False,
-        )
+    # ── catégories / salons ──────────────────────────────────────────────
+    async def _categories_and_channels(
+        self, guild: discord.Guild, spec: BuildSpec, role_map: dict[str, discord.Role]
+    ) -> dict[str, discord.abc.GuildChannel]:
+        channel_map: dict[str, discord.abc.GuildChannel] = {}
+        for cat_spec in spec.categories:
+            category = await self._sync_category(guild, cat_spec, role_map)
+            for ch_spec in cat_spec.channels:
+                channel = await self._sync_channel(guild, category, ch_spec, role_map)
+                if channel:
+                    channel_map[ch_spec.key] = channel
+        return channel_map
 
-        muted = get("🔇 Muted")
-        if muted is None:
-            try:
-                muted = await guild.create_role(
-                    name="🔇 Muted",
-                    colour=discord.Colour.from_str(HEX["grey"]),
-                    permissions=discord.Permissions.none(),
-                    reason="Construction du blueprint",
+    async def _sync_category(self, guild: discord.Guild, spec, role_map):
+        row = self.db.get_build_object(guild.id, "category", spec.key)
+        category = guild.get_channel(int(row["discord_id"])) if row else None
+        if not isinstance(category, discord.CategoryChannel):
+            category = discord.utils.get(guild.categories, name=spec.name)
+        overwrites = self._overwrites(guild, spec.permissions, role_map)
+        try:
+            if category is None:
+                category = await guild.create_category(
+                    spec.name, overwrites=overwrites, reason="Build custom"
                 )
-                self.report.roles += 1
-            except discord.HTTPException:
-                muted = None
+                self.report.categories += 1
+            else:
+                await category.edit(name=spec.name, overwrites=overwrites, reason="Build custom")
+            self.db.set_build_object(guild.id, "category", spec.key, category.id)
+            return category
+        except discord.Forbidden:
+            self.report.errors.append(f"Catégorie **{spec.name}** : permissions insuffisantes.")
+        except discord.HTTPException as exc:
+            self.report.warnings.append(f"Catégorie **{spec.name}** non appliquée ({exc.status}).")
+        return category
 
-        await ensure(ARTIST_ROLE_NAME, colour=HEX["violet"], perms=discord.Permissions.none(), hoist=True)
-        await ensure(CURATOR_ROLE_NAME, colour=HEX["mint"], perms=discord.Permissions.none(), hoist=True)
-
-        for group, names in STYLE_ROLES.items():
-            for name in names:
-                try:
-                    if get(name) is None:
-                        await guild.create_role(
-                            name=name,
-                            colour=discord.Colour.from_str(HEX["silver"]),
-                            permissions=discord.Permissions.none(),
-                            mentionable=group.startswith("📣"),
-                            reason="Rôle de menu (self-assignable)",
-                        )
-                        self.report.roles += 1
-                        await asyncio.sleep(0.15)
-                    else:
-                        role = get(name)
-                        if role and role.mentionable != group.startswith("📣"):
-                            await role.edit(mentionable=group.startswith("📣"))
-                except discord.HTTPException:
-                    pass
-
-        await self.ensure_optin_roles(guild)
-        # Le bot doit être haut dans la hiérarchie pour créer/gérer les salons.
+    async def _sync_channel(
+        self,
+        guild: discord.Guild,
+        category: Optional[discord.CategoryChannel],
+        spec: ChannelSpec,
+        role_map: dict[str, discord.Role],
+    ):
+        row = self.db.get_build_object(guild.id, "channel", spec.key)
+        channel = guild.get_channel(int(row["discord_id"])) if row else None
+        if isinstance(channel, discord.CategoryChannel):
+            channel = None
+        if channel is None:
+            channel = discord.utils.get(guild.channels, name=spec.name)
+            if isinstance(channel, discord.CategoryChannel):
+                channel = None
+        overwrites = self._overwrites(guild, spec.permissions, role_map)
         try:
-            me = guild.me
-            if owner and me.top_role.position < owner.position:
-                saved = [r for r in me.roles if not r.is_default()]
-                await me.edit(roles=saved + [owner])
-        except discord.HTTPException:
-            self.report.warnings.append(
-                "Place le rôle du bot au-dessus de 👑 Owner dans la hiérarchie des rôles."
+            if channel is None:
+                channel = await self._create_channel(guild, category, spec, overwrites)
+                self.report.channels += 1
+            else:
+                if not _same_kind(channel, spec.kind):
+                    self.report.warnings.append(
+                        f"Salon **{spec.name}** : type différent ({spec.kind}), non modifié."
+                    )
+                    return channel
+                kwargs = {
+                    "name": spec.name,
+                    "overwrites": overwrites,
+                    "reason": "Build custom",
+                }
+                if category is not None:
+                    kwargs["category"] = category
+                if isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
+                    kwargs["topic"] = spec.topic or None
+                    kwargs["nsfw"] = spec.nsfw
+                if isinstance(channel, discord.TextChannel):
+                    kwargs["slowmode_delay"] = spec.slowmode
+                if isinstance(channel, discord.ForumChannel) and spec.tags:
+                    kwargs["available_tags"] = [discord.ForumTag(name=t) for t in spec.tags]
+                await channel.edit(**kwargs)
+            self.db.set_build_object(
+                guild.id, "channel", spec.key, channel.id, parent_id=category.id if category else None
             )
-
-        return owner, admin, mod, member, muted
-
-    # ── « choisis tes salons » ───────────────────────────────────────────
-    async def ensure_optin_roles(self, guild: discord.Guild) -> int:
-        """Crée les rôles de masquage manquants. Retourne le nombre créé."""
-        created = 0
-        for key in OPTIN_CATEGORIES:
-            name = optin_role_name(key)
-            if discord.utils.get(guild.roles, name=name) is not None:
-                continue
-            try:
-                await guild.create_role(
-                    name=name,
-                    colour=discord.Colour.from_str(HEX["silver"]),
-                    permissions=discord.Permissions.none(),
-                    mentionable=False,
-                    reason="Choisis tes salons (optionnel)",
-                )
-                created += 1
-                self.report.roles += 1
-                await asyncio.sleep(0.15)
-            except discord.HTTPException:
-                self.report.warnings.append(f"Rôle « {name} » non créé (permissions ?).")
-        return created
-
-    def role_channel(self, guild: discord.Guild):
-        """Retrouve le salon « choisis tes salons » s'il existe déjà."""
-        row = self.db.get_guild(guild.id)
-        try:
-            saved = row["roles_channel"] if row else None
-        except (IndexError, KeyError):
-            saved = None
-        if saved:
-            channel = guild.get_channel(int(saved))
-            if isinstance(channel, discord.TextChannel):
-                return channel
-        return discord.utils.find(
-            lambda c: isinstance(c, discord.TextChannel) and "choisis-tes-salons" in c.name,
-            guild.text_channels,
-        )
-
-    async def ensure_role_channel(self, guild: discord.Guild, cache: dict | None = None):
-        """Retourne le salon « choisis tes salons », en le créant au besoin."""
-        channel = self.role_channel(guild)
-        if channel is not None:
             return channel
-        category = discord.utils.get(guild.categories, name="🚪 Accueil")
-        if category is None and cache:
-            # En sortie de build, les catégories viennent d'être créées : le cache
-            # de `guild.categories` peut être en retard d'un rafraîchissement.
-            category = next((c for c in cache.values() if isinstance(c, discord.CategoryChannel) and "Accueil" in c.name), None)
-        try:
-            channel = await guild.create_text_channel(
-                ROLE_CHANNEL,
-                category=category,
-                topic="Choisis les salons que tu veux voir dans ta barre latérale.",
-                reason="Choisis tes salons",
+        except discord.Forbidden:
+            self.report.errors.append(f"Salon **{spec.name}** : permissions insuffisantes.")
+        except discord.HTTPException as exc:
+            self.report.warnings.append(f"Salon **{spec.name}** non appliqué ({exc.status}).")
+        return channel
+
+    async def _create_channel(self, guild, category, spec: ChannelSpec, overwrites):
+        if spec.kind == "voice":
+            return await guild.create_voice_channel(
+                spec.name, category=category, overwrites=overwrites, reason="Build custom"
             )
-            self.report.channels += 1
-            return channel
-        except discord.HTTPException:
-            self.report.warnings.append("Salon « choisis tes salons » non créé.")
-            return None
-
-    async def publish_channel_picker(self, guild: discord.Guild, channel=None, cache: dict | None = None) -> bool:  # noqa: ANN001
-        """(Ré)publie le panneau persistant « choisis tes salons »."""
-        channel = channel or await self.ensure_role_channel(guild, cache)
-        if not isinstance(channel, discord.TextChannel):
-            self.report.warnings.append("Panneau « choisis tes salons » non publié (salon introuvable).")
-            return False
-        try:
-            await _upsert_anchor(channel, self.bot, "channels", channel_picker_embed(guild), ChannelPickerView())
-            return True
-        except discord.HTTPException:
-            self.report.warnings.append("Panneau « choisis tes salons » non publié.")
-            return False
-
-    async def build_roles(self, guild: discord.Guild) -> dict:
-        """Installe (ou réinstalle) tout le système « choisis tes salons »."""
-        created = await self.ensure_optin_roles(guild)
-        channel = await self.ensure_role_channel(guild)
-        roles_ok = await self._publish_role_panel(guild, channel)
-        picker_ok = await self.publish_channel_picker(guild, channel)
-        return {
-            "roles_created": created,
-            "roles_total": len(OPTIN_CATEGORIES),
-            "channel": channel,
-            "roles_panel": roles_ok,
-            "picker": picker_ok,
-            "warnings": list(self.report.warnings),
-        }
-
-    # ── salons ───────────────────────────────────────────────────────────
-    def _category_overwrites(self, guild, bot, mode, staff_role, allow_write: bool = False):
-        ow = {}
-        if mode == "public":
-            ow[guild.default_role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=allow_write,
-                add_reactions=True,
-                read_message_history=True,
-                create_public_threads=allow_write,
-            )
-        else:
-            ow[guild.default_role] = discord.PermissionOverwrite(view_channel=False)
-        if staff_role:
-            ow[staff_role] = discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, manage_messages=True, manage_channels=True
-            )
-        ow[bot] = discord.PermissionOverwrite(
-            view_channel=True, send_messages=True, manage_channels=True, manage_messages=True
-        )
-        return ow
-
-    async def _create_channel(self, guild, me, category, spec: ChannelSpec, staff_role, member_role, muted_role):
-        ow = _overwrites(guild, me, spec, staff_role, member_role, muted_role)
         if spec.kind == "forum":
-            tags = [discord.ForumTag(name=t) for t in spec.tags[:5]]
             return await guild.create_forum(
                 spec.name,
                 category=category,
                 topic=spec.topic or None,
-                overwrites=ow,
+                overwrites=overwrites,
                 slowmode_delay=spec.slowmode,
-                available_tags=tags or None,
-                default_layout=discord.ForumLayoutType.gallery_view if "suggestions" in spec.name else discord.ForumLayoutType.list_view,
-                reason="Construction du blueprint",
-            )
-        if spec.kind == "voice":
-            return await guild.create_voice_channel(
-                spec.name, category=category, overwrites=ow, reason="Construction du blueprint"
+                nsfw=spec.nsfw,
+                available_tags=[discord.ForumTag(name=t) for t in spec.tags] or None,
+                reason="Build custom",
             )
         return await guild.create_text_channel(
             spec.name,
             category=category,
             topic=spec.topic or None,
-            overwrites=ow,
+            overwrites=overwrites,
             slowmode_delay=spec.slowmode,
-            reason="Construction du blueprint",
+            nsfw=spec.nsfw,
+            reason="Build custom",
         )
 
-    async def _update_channel(self, ch, spec: ChannelSpec, guild, me, staff_role, member_role, muted_role):
-        ow = _overwrites(guild, me, spec, staff_role, member_role, muted_role)
-        try:
-            if isinstance(ch, discord.TextChannel):
-                await ch.edit(
-                    topic=spec.topic or None,
-                    slowmode_delay=spec.slowmode,
-                    overwrites=ow,
-                    reason="Mise à jour du blueprint",
-                )
-            elif isinstance(ch, discord.ForumChannel):
-                await ch.edit(topic=spec.topic or None, overwrites=ow, reason="Mise à jour du blueprint")
-        except discord.HTTPException:
-            self.report.warnings.append(f"Salon {ch.name} non mis à jour.")
-
-    async def _refresh_channels(self, guild: discord.Guild, channel_map: dict) -> None:
-        """Réapplique les permissions des catégories existantes (repair)."""
-        for cat_spec in BLUEPRINT:
-            cat = discord.utils.get(guild.categories, name=cat_spec.name)
-            if cat is None:
+    # ── réglages ─────────────────────────────────────────────────────────
+    async def _settings(
+        self,
+        guild: discord.Guild,
+        spec: BuildSpec,
+        role_map: dict[str, discord.Role],
+        channel_map: dict[str, discord.abc.GuildChannel],
+    ) -> None:
+        settings = spec.settings
+        values: dict[str, int | None] = {}
+        for field_name in ("member_role", "staff_role", "muted_role"):
+            if field_name not in settings.configured:
                 continue
-            try:
-                staff_role = discord.utils.get(guild.roles, name=MOD_ROLE_NAME) or discord.utils.get(
-                    guild.roles, name=ADMIN_ROLE_NAME
-                )
-                await cat.edit(
-                    overwrites=self._category_overwrites(
-                        guild,
-                        guild.me,
-                        cat_spec.mode,
-                        staff_role,
-                        any(c.write == "everyone" for c in cat_spec.channels),
-                    ),
-                    reason="Construction du blueprint",
-                )
-            except discord.HTTPException:
-                pass
+            ref = getattr(settings, field_name)
+            role = self._role_by_ref(guild, ref, role_map) if ref else None
+            values[field_name] = role.id if role else None
+            if ref and role is None:
+                self.report.warnings.append(f"Réglage `{field_name}` : rôle `{ref}` introuvable.")
+        for field_name in (
+            "log_channel",
+            "drop_channel",
+            "gallery_channel",
+            "submission_channel",
+            "welcome_channel",
+            "rules_channel",
+            "roles_channel",
+        ):
+            if field_name not in settings.configured:
+                continue
+            ref = getattr(settings, field_name)
+            channel = (channel_map.get(ref) or self._channel_by_ref(guild, ref)) if ref else None
+            values[field_name] = channel.id if channel else None
+            if ref and channel is None:
+                self.report.warnings.append(f"Réglage `{field_name}` : salon `{ref}` introuvable.")
+        if values:
+            self.db.set_setting(guild.id, **values)
 
-    def _store_channels(self, guild: discord.Guild, channels: dict) -> None:
-        def find(substr: str):
-            for name, ch in channels.items():
-                if substr in name:
-                    return ch.id
+    # ── identité du serveur (uniquement si fournie) ──────────────────────
+    async def _server(self, guild: discord.Guild, spec: BuildSpec) -> None:
+        server = spec.server
+        kwargs: dict = {}
+        if server.name and server.name != guild.name:
+            kwargs["name"] = server.name
+        if server.description:
+            kwargs["description"] = server.description
+        icon = await self._image_bytes(guild.id, server.icon)
+        if icon:
+            kwargs["icon"] = icon
+        banner = await self._image_bytes(guild.id, server.banner)
+        if banner:
+            kwargs["banner"] = banner
+        if not kwargs:
+            return
+        try:
+            await guild.edit(**kwargs, reason="Build custom")
+        except discord.Forbidden:
+            self.report.warnings.append("Identité du serveur non modifiée (permissions).")
+        except discord.HTTPException as exc:
+            self.report.warnings.append(f"Identité du serveur non modifiée ({exc.status}).")
+
+    async def _image_bytes(self, guild_id: int, reference: str) -> Optional[bytes]:
+        """Résout `asset:<id>`, une URL ou un fichier local en octets."""
+        if not reference:
+            return None
+        row = asset_lib.resolve_reference(self.db, guild_id, reference)
+        if row is not None:
+            return asset_lib.read_asset(row)
+        if reference.startswith(("http://", "https://")):
+            return await self._fetch(reference)
+        path = resolve_file(guild_id, reference)
+        if path is not None:
+            try:
+                return path.read_bytes()
+            except OSError:
+                return None
+        return None
+
+    async def _fetch(self, url: str) -> Optional[bytes]:
+        session = getattr(self.bot, "session", None)
+        if session is None:
+            return None
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.read()
+                return data if len(data) <= 16 * 1024 * 1024 else None
+        except (aiohttp.ClientError, OSError):
             return None
 
-        self.db.set_setting(
-            guild.id,
-            rules_channel=find("règles"),
-            log_channel=find("logs-bot"),
-            gallery_channel=find("vitrine"),
-            drop_channel=find("drop-du-jour"),
-            submission_channel=find("suggestions"),
-            drop_hour=10,
-        )
-
-    # ── emojis ───────────────────────────────────────────────────────────
-    async def _emojis(self, guild: discord.Guild) -> None:
-        if not guild.me.guild_permissions.manage_expressions:
-            self.report.warnings.append("Emojis non ajoutés (permission « Gérer les expressions » manquante).")
+    # ── emojis custom (uniquement ceux fournis) ──────────────────────────
+    async def _emojis(self, guild: discord.Guild, spec: BuildSpec) -> None:
+        if not spec.emojis:
             return
-        existing = {e.name for e in guild.emojis}
-        for name in CUSTOM_EMOJIS:
-            if name in existing:
+        if not guild.me or not guild.me.guild_permissions.manage_expressions:
+            self.report.warnings.append("Emojis non ajoutés (permission « Gérer les expressions »).")
+            return
+        existing = {e.name: e for e in guild.emojis}
+        for emoji_spec in spec.emojis:
+            row = self.db.get_build_object(guild.id, "emoji", emoji_spec.key)
+            if row and guild.get_emoji(int(row["discord_id"])):
+                continue
+            if emoji_spec.name in existing:
+                self.db.set_build_object(guild.id, "emoji", emoji_spec.key, existing[emoji_spec.name].id)
+                continue
+            data = await self._image_bytes(guild.id, emoji_spec.image)
+            if data is None:
+                self.report.warnings.append(f"Emoji `{emoji_spec.name}` : image introuvable.")
                 continue
             try:
-                await guild.create_custom_emoji(name=name, image=art.emoji_png(name), reason=f"Décoration — {self.brand}")
+                emoji = await guild.create_custom_emoji(
+                    name=emoji_spec.name, image=data, reason="Build custom"
+                )
+                self.db.set_build_object(guild.id, "emoji", emoji_spec.key, emoji.id)
                 self.report.emojis += 1
-                await asyncio.sleep(0.4)
-            except discord.HTTPException:
-                self.report.warnings.append(f"Emoji `{name}` non ajouté.")
+            except discord.HTTPException as exc:
+                self.report.warnings.append(f"Emoji `{emoji_spec.name}` non ajouté ({exc.status}).")
 
-    # ── galeries ─────────────────────────────────────────────────────────
-    async def _seed_galleries(self, guild: discord.Guild, channels: dict) -> None:
-        count = max(0, self.bot.config.gallery_seed_count)
-        if count == 0:
+    # ── messages custom ──────────────────────────────────────────────────
+    async def _messages(self, guild: discord.Guild, spec: BuildSpec) -> None:
+        for message_spec in spec.messages:
+            await self._publish_message(guild, message_spec)
+
+    async def _publish_message(self, guild: discord.Guild, spec: MessageSpec) -> None:
+        channel = self._channel_by_ref(guild, spec.channel)
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            self.report.warnings.append(f"Message `{spec.key}` : salon `{spec.channel}` introuvable.")
             return
-        for cat_spec in BLUEPRINT:
-            for spec in cat_spec.channels:
-                if not spec.seed_key or spec.kind != "text":
-                    continue
-                ch = channels.get(spec.name)
-                if ch is None or not isinstance(ch, discord.TextChannel):
-                    continue
-                have = self.db.count_items(guild.id, ch.id)
-                if have > 0:
-                    continue
-                key = spec.seed_key
-                title_base, _ = art.gallery_meta(key)
-                for variant in range(count):
-                    try:
-                        img = art.make_abstract(1024, key, variant)
-                        view = self.bot.persistent_view_for("gallery", guild.id, ch.id)
-                        file = discord.File(io_bytes(img), filename=f"pfp_{key}_{variant}.png")
-                        emb = embed(
-                            title=f"✦ {title_base} #{variant + 1}",
-                            description=f"Un modèle **{title_base.lower()}** pour ton inspiration.\n"
-                            f"{LINE}\n`!save` sous une PFP pour la garder dans ta collection.",
-                            color=art.palette_for(key)[1],
-                            image="attachment://" + file.filename,
-                        )
-                        emb.set_footer(text=f"{self.brand} · visuel d'exemple généré")
-                        msg = await ch.send(embed=emb, file=file, view=view)
-                        self.db.add_item(guild.id, ch.id, msg.id, f"{title_base} #{variant + 1}", key, variant)
-                        self.report.seeded += 1
-                    except discord.HTTPException:
-                        self.report.warnings.append(f"Seed impossible dans #{spec.name}.")
-                        break
-                    await asyncio.sleep(0.6)
-
-    # ── ancres (messages persistants) ────────────────────────────────────
-    async def _publish_role_panel(self, guild: discord.Guild, channel) -> bool:  # noqa: ANN001
-        """Publie le menu de rôles de style/personnalisation."""
-        if not isinstance(channel, discord.TextChannel):
-            return False
-        self.db.set_setting(guild.id, roles_channel=channel.id)
-        try:
-            roles = {r.name: r for r in guild.roles}
-            view = RolesView(STYLE_ROLES, roles, guild.id)
-            e = embed(
-                title="🎨 Choisis tes rôles",
-                description=(
-                    f"Personnalise ton expérience : sélectionne les rôles qui te ressemblent.\n{LINE}\n"
-                    + "\n".join(f"**{group}**\n" + " · ".join(vals) for group, vals in STYLE_ROLES.items())
-                    + f"\n{LINE}\nLes rôles sont libres : repasse quand tu veux, rien n'est définitif."
-                ),
-                color=HEX["rose"],
-            )
-            await _upsert_anchor(channel, self.bot, "roles", e, view)
-            return True
-        except discord.HTTPException:
-            self.report.warnings.append("Menu de rôles non publié.")
-            return False
-
-    async def _anchors(self, guild: discord.Guild, channels: dict, member_role=None) -> None:
-        by_key: dict[str, discord.abc.GuildChannel] = {}
-        for name, ch in channels.items():
-            for needle in ("règles", "annonces", "introductions", "choisis-tes-salons", "pfp-bot"):
-                if needle in name:
-                    by_key[needle] = ch
-
-        intro = by_key.get("introductions")
-        self.db.set_setting(guild.id, welcome_channel=intro.id if intro else None)
-        rules = by_key.get("règles")
-        if isinstance(rules, discord.TextChannel):
-            try:
-                view = RulesView(member_role.id if member_role else None)
-                e = embed(
-                    title=f"📜 Règles de {self.brand}",
-                    description=(
-                        f"Bienvenue sur **{self.brand}**, la maison des photos de profil ✦\n{LINE}\n"
-                        "**1.** Sois respectueux : aucune insulte, harcèlement ou discrimination.\n"
-                        "**2.** Une PFP par message dans les galeries, avec un titre clair.\n"
-                        "**3.** Pas de NSFW, de contenu haineux ou de visuels protégés par un copyright strict.\n"
-                        "**4.** Les galeries sont en lecture seule : propose via **📥・suggestions-pfp**.\n"
-                        "**5.** Pas de publicité, de spam ni de liens suspects (AutoMod est actif).\n"
-                        "**6.** Respecte les thèmes des salons et le travail du staff.\n"
-                        "**7.** En cas de souci, ouvre un topic dans **❓・aide** ou mentionne un modérateur.\n"
-                        f"{LINE}\nEn cliquant ci-dessous, tu acceptes ces règles et débloques le serveur."
-                    ),
-                    color=HEX["violet"],
-                )
-                await _upsert_anchor(rules, self.bot, "rules", e, view)
-            except discord.HTTPException:
-                self.report.warnings.append("Ancre des règles non publiée.")
-
-        bot_ch = by_key.get("pfp-bot")
-        if isinstance(bot_ch, discord.TextChannel):
-            try:
-                e = embed(
-                    title=f"🤖 {self.brand} — commandes",
-                    description=(
-                        f"Le bot tient toute la galerie. Voici les commandes de base :\n{LINE}\n"
-                        "`!help` · le menu complet des commandes\n"
-                        "`!pfp` · une photo de profil au hasard\n"
-                        "`!pfp anime` · une PFP d'un thème précis\n"
-                        "`!gallery` · un collage de 9 PFP\n"
-                        "`!daily` · la PFP du jour\n"
-                        "`!save` · garde une PFP dans ta collection\n"
-                        "`!profile` · ta carte de profil\n"
-                        "`!themes` · tous les thèmes disponibles\n"
-                        f"{LINE}\nPréfixe : `!` — les commandes slash existent aussi : tape `/pfp`."
-                    ),
-                    color=HEX["cyan"],
-                )
-                await _upsert_anchor(bot_ch, self.bot, "bothelp", e, None)
-            except discord.HTTPException:
-                self.report.warnings.append("Message d'aide non publié.")
-
-        # Salon « choisis tes salons » : menus de rôles + sélection des catégories
-        role_ch = None
-        for name, ch in channels.items():
-            if "choisis-tes-salons" in name:
-                role_ch = ch
-        if isinstance(role_ch, discord.TextChannel):
-            await self._publish_role_panel(guild, role_ch)
-            await self.publish_channel_picker(guild, role_ch)
-        else:
-            # Serveur déjà construit sans ce salon : `/buildroles` l'installe.
-            created = await self.ensure_role_channel(guild, channels)
-            if isinstance(created, discord.TextChannel):
-                await self.ensure_optin_roles(guild)
-                await self._publish_role_panel(guild, created)
-                await self.publish_channel_picker(guild, created)
-
-        # Message d'accueil des galeries (une seule fois par salon)
-        for cat_spec in BLUEPRINT:
-            for spec in cat_spec.channels:
-                ch = channels.get(spec.name)
-                if spec.seed_key and isinstance(ch, discord.TextChannel):
-                    await _send_intro_once(ch, self.bot, cat_spec.description)
-                    break
-
-    # ── AutoMod ──────────────────────────────────────────────────────────
-    async def _automod(self, guild: discord.Guild, staff_role) -> None:
-        if not guild.me.guild_permissions.manage_guild:
-            self.report.warnings.append("AutoMod non configuré (permission « Gérer le serveur » manquante).")
-            return
-        try:
-            existing = {r.name for r in await guild.fetch_automod_rules()}
-        except discord.HTTPException:
-            existing = set()
-
-        block = [discord.AutoModRuleAction(type=discord.AutoModRuleActionType.block_message)]
-        alert_channel = self.bot.log_channel_id(guild)
-        alert = (
-            [discord.AutoModRuleAction(type=discord.AutoModRuleActionType.send_alert_message, channel_id=alert_channel)]
-            if alert_channel
-            else []
+        await self._delete_mapped_message(guild, "message", spec.key)
+        emb = embed(
+            title=spec.title or None,
+            description=spec.description or None,
+            color=spec.color,
+            footer=spec.footer or None,
         )
-        specs = [
-            (
-                "PFP · Anti-invite",
-                discord.AutoModTrigger(
-                    type=discord.AutoModRuleTriggerType.keyword,
-                    keyword_filter=["discord.gg/*", "discord.com/invite/*", "discordapp.com/invite/*"],
-                ),
-                block,
-            ),
-            (
-                "PFP · Anti-spam",
-                discord.AutoModTrigger(type=discord.AutoModRuleTriggerType.mention_spam, mention_limit=6),
-                block,
-            ),
-            (
-                "PFP · Langage",
-                discord.AutoModTrigger(type=discord.AutoModRuleTriggerType.keyword_preset, presets=discord.AutoModPresets.all()),
-                alert + block,
-            ),
-        ]
-        for name, trigger, actions in specs:
-            if name in existing:
-                continue
+        file = None
+        if spec.image:
+            if spec.image.startswith(("http://", "https://")):
+                emb.set_image(url=spec.image)
+            else:
+                data = await self._image_bytes(guild.id, spec.image)
+                if data:
+                    filename = _filename_for(spec.image)
+                    file = discord.File(io.BytesIO(data), filename=filename)
+                    emb.set_image(url=f"attachment://{filename}")
+                else:
+                    self.report.warnings.append(f"Message `{spec.key}` : image introuvable.")
+        view = None
+        if spec.button:
+            view = BuildButtonView(
+                spec.button,
+                build_button_id(guild.id, spec.key),
+                spec.button_label,
+                spec.button_emoji,
+            )
+        # Message déjà publié dans le même salon : on le modifie sur place
+        # (aucun historique perdu), sinon on le remplace.
+        row = self.db.get_build_object(guild.id, "message", spec.key)
+        if row and row["parent_id"] and int(row["parent_id"]) == channel.id:
             try:
-                await guild.create_automod_rule(
-                    name=name,
+                msg = await channel.fetch_message(int(row["discord_id"]))
+                kwargs = {"embed": emb, "view": view, "attachments": [file] if file else []}
+                await msg.edit(**kwargs)
+                self.report.messages += 1
+                return
+            except (discord.NotFound, discord.HTTPException):
+                pass
+        await self._delete_mapped_message(guild, "message", spec.key)
+        try:
+            kwargs = {"embed": emb}
+            if file:
+                kwargs["file"] = file
+            if view:
+                kwargs["view"] = view
+            msg = await channel.send(**kwargs)
+            self.db.set_build_object(guild.id, "message", spec.key, msg.id, parent_id=channel.id)
+            self.report.messages += 1
+        except discord.HTTPException as exc:
+            self.report.warnings.append(f"Message `{spec.key}` non publié ({exc.status}).")
+
+    async def _delete_mapped_message(self, guild: discord.Guild, kind: str, key: str) -> None:
+        row = self.db.get_build_object(guild.id, kind, key)
+        if not row:
+            return
+        channel = guild.get_channel(int(row["parent_id"])) if row["parent_id"] else None
+        if isinstance(channel, (discord.TextChannel, discord.Thread)):
+            try:
+                msg = await channel.fetch_message(int(row["discord_id"]))
+                await msg.delete()
+            except (discord.NotFound, discord.HTTPException):
+                pass
+        self.db.delete_build_object(guild.id, kind, key)
+
+    # ── menus de rôles custom ────────────────────────────────────────────
+    async def _role_menus(self, guild: discord.Guild, spec: BuildSpec) -> None:
+        for menu in spec.role_menus:
+            await self._publish_role_menu(guild, menu)
+
+    async def _publish_role_menu(self, guild: discord.Guild, menu: RoleMenuSpec) -> None:
+        channel = self._channel_by_ref(guild, menu.channel)
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            self.report.warnings.append(f"Menu `{menu.key}` : salon `{menu.channel}` introuvable.")
+            return
+        roles = []
+        for ref in menu.roles:
+            role = self._role_by_ref(guild, ref, {})
+            if role is None:
+                self.report.warnings.append(f"Menu `{menu.key}` : rôle `{ref}` introuvable.")
+                continue
+            roles.append(role)
+        if not roles:
+            self.report.warnings.append(f"Menu `{menu.key}` : aucun rôle valide, non publié.")
+            return
+        from .ui import RolesView
+
+        key = f"rolemenu:{menu.key}"
+        view = RolesView({menu.title: [r.name for r in roles]}, {r.name: r for r in roles}, guild.id)
+        emb = embed(title=menu.title, description=menu.description or None, color=menu.color)
+        row = self.db.get_build_object(guild.id, "message", key)
+        if row and row["parent_id"] and int(row["parent_id"]) == channel.id:
+            try:
+                msg = await channel.fetch_message(int(row["discord_id"]))
+                await msg.edit(embed=emb, view=view)
+                self.report.messages += 1
+                return
+            except (discord.NotFound, discord.HTTPException):
+                pass
+        await self._delete_mapped_message(guild, "message", key)
+        try:
+            msg = await channel.send(embed=emb, view=view)
+            self.db.set_build_object(guild.id, "message", key, msg.id, parent_id=channel.id)
+            self.report.messages += 1
+        except discord.HTTPException as exc:
+            self.report.warnings.append(f"Menu `{menu.key}` non publié ({exc.status}).")
+
+    # ── AutoMod custom ───────────────────────────────────────────────────
+    async def _automod(self, guild: discord.Guild, spec: BuildSpec) -> None:
+        if not spec.automod:
+            return
+        if not guild.me or not guild.me.guild_permissions.manage_guild:
+            self.report.warnings.append("AutoMod non configuré (permission « Gérer le serveur »).")
+            return
+        try:
+            existing = {r.name: r for r in await guild.fetch_automod_rules()}
+        except discord.HTTPException:
+            existing = {}
+        for rule_spec in spec.automod:
+            await self._sync_automod(guild, rule_spec, existing)
+
+    async def _sync_automod(
+        self, guild: discord.Guild, spec: AutomodSpec, existing: dict[str, discord.AutoModRule]
+    ) -> None:
+        trigger = _automod_trigger(spec)
+        if trigger is None:
+            self.report.warnings.append(f"AutoMod `{spec.name}` : déclencheur invalide.")
+            return
+        actions = []
+        if spec.action in ("block", "both"):
+            actions.append(discord.AutoModRuleAction(type=discord.AutoModRuleActionType.block_message))
+        alert_channel = self._channel_by_ref(guild, spec.alert_channel)
+        if spec.action in ("alert", "both") and isinstance(alert_channel, discord.TextChannel):
+            actions.append(
+                discord.AutoModRuleAction(
+                    type=discord.AutoModRuleActionType.send_alert_message,
+                    channel_id=alert_channel.id,
+                )
+            )
+        if not actions:
+            self.report.warnings.append(f"AutoMod `{spec.name}` : aucune action valide.")
+            return
+        exempt_roles = [r for r in (self._role_by_ref(guild, ref, {}) for ref in spec.exempt_roles) if r]
+        exempt_channels = [
+            c for c in (self._channel_by_ref(guild, ref) for ref in spec.exempt_channels) if c
+        ]
+        row = self.db.get_build_object(guild.id, "automod", spec.key)
+        rule = None
+        if row:
+            try:
+                rule = await guild.fetch_automod_rule(int(row["discord_id"]))
+            except discord.HTTPException:
+                rule = None
+        rule = rule or existing.get(spec.name)
+        try:
+            if rule is None:
+                rule = await guild.create_automod_rule(
+                    name=spec.name,
                     event_type=discord.AutoModRuleEventType.message_send,
                     trigger=trigger,
                     actions=actions,
                     enabled=True,
-                    exempt_roles=[staff_role] if staff_role else [],
-                    exempt_channels=[alert_channel] if alert_channel else [],
-                    reason=f"Protection — {self.brand}",
+                    exempt_roles=exempt_roles,
+                    exempt_channels=exempt_channels,
+                    reason="Build custom",
                 )
-            except discord.HTTPException:
-                self.report.warnings.append(f"Règle AutoMod « {name} » non créée.")
+            else:
+                await rule.edit(
+                    name=spec.name,
+                    trigger=trigger,
+                    actions=actions,
+                    enabled=True,
+                    exempt_roles=exempt_roles,
+                    exempt_channels=exempt_channels,
+                    reason="Build custom",
+                )
+            self.db.set_build_object(guild.id, "automod", spec.key, rule.id)
+            self.report.automod += 1
+        except discord.HTTPException as exc:
+            self.report.warnings.append(f"AutoMod `{spec.name}` non appliqué ({exc.status}).")
 
+    # ── suppression des objets retirés du build ──────────────────────────
+    async def _prune(self, guild: discord.Guild, spec: BuildSpec) -> None:
+        for kind in ("message", "automod", "emoji", "channel", "category", "role"):
+            keep = spec.keys(kind)
+            for row in self.db.build_objects(guild.id, kind):
+                if row["key"] in keep:
+                    continue
+                await self._delete_object(guild, kind, int(row["discord_id"]), row["parent_id"])
+                self.db.delete_build_object(guild.id, kind, row["key"])
+                self.report.pruned += 1
+
+    async def _delete_object(
+        self, guild: discord.Guild, kind: str, object_id: int, parent_id: Optional[int]
+    ) -> None:
+        try:
+            if kind == "role":
+                role = guild.get_role(object_id)
+                if role and not role.managed and role != guild.default_role:
+                    await role.delete(reason="Build custom : retiré")
+            elif kind in ("channel", "category"):
+                channel = guild.get_channel(object_id)
+                if channel:
+                    await channel.delete(reason="Build custom : retiré")
+            elif kind == "emoji":
+                emoji = guild.get_emoji(object_id)
+                if emoji:
+                    await emoji.delete(reason="Build custom : retiré")
+            elif kind == "automod":
+                rule = await guild.fetch_automod_rule(object_id)
+                await rule.delete(reason="Build custom : retiré")
+            elif kind == "message":
+                channel = guild.get_channel(parent_id) if parent_id else None
+                if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                    msg = await channel.fetch_message(object_id)
+                    await msg.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    async def delete_tracked(self, guild: discord.Guild) -> int:
+        """Supprime les objets créés par le build (utilisé par `!build reset`)."""
+        count = 0
+        for kind in ("message", "automod", "emoji", "channel", "category", "role"):
+            for row in self.db.build_objects(guild.id, kind):
+                await self._delete_object(guild, kind, int(row["discord_id"]), row["parent_id"])
+                self.db.delete_build_object(guild.id, kind, row["key"])
+                count += 1
+        return count
+
+    # ── utilitaires publics ──────────────────────────────────────────────
     def gallery_channel_for(self, guild: discord.Guild, key: str):
-        """Retrouve le salon galerie d'un thème (seed_key → nom du blueprint)."""
-        spec = next((c for cat in BLUEPRINT for c in cat.channels if c.seed_key == key), None)
+        spec = load_build(self.db, guild.id)
         if spec:
-            ch = discord.utils.get(guild.text_channels, name=spec.name)
-            if ch:
-                return ch
+            channel_spec = spec.channel_for_theme(key)
+            if channel_spec:
+                channel = self._channel_by_ref(guild, channel_spec.key)
+                if channel:
+                    return channel
         row = self.db.get_guild(guild.id)
         if row and row["gallery_channel"]:
-            ch = guild.get_channel(row["gallery_channel"])
-            if ch:
-                return ch
+            return guild.get_channel(int(row["gallery_channel"]))
         return None
 
-    # ── drops ────────────────────────────────────────────────────────────
-    async def drop_now(self, guild: discord.Guild, key: str | None = None, channel_id: int | None = None):
+    def channel_for_setting(self, guild: discord.Guild, field_name: str):
         row = self.db.get_guild(guild.id)
-        channel = None
-        if channel_id:
-            channel = guild.get_channel(channel_id)
-        if channel is None and row and row["drop_channel"]:
-            channel = guild.get_channel(row["drop_channel"])
+        if row and row[field_name]:
+            return guild.get_channel(int(row[field_name]))
+        return None
+
+    async def drop_now(
+        self,
+        guild: discord.Guild,
+        theme: str | None = None,
+        channel_id: int | None = None,
+    ):
+        """Publie un drop à partir d'une image importée (jamais générée)."""
+        from . import images
+
+        channel = guild.get_channel(channel_id) if channel_id else None
         if channel is None:
-            channel = discord.utils.get(guild.text_channels, name=DROP_CHANNEL)
+            channel = self.channel_for_setting(guild, "drop_channel")
         if not isinstance(channel, discord.TextChannel):
-            return None
-        keys = [c.seed_key for cat in BLUEPRINT for c in cat.channels if c.seed_key]
-        key = key or keys[(self.db.get_counter(guild.id, "drop") + 1) % len(keys)]
-        variant = self.db.bump_counter(guild.id, "drop") + 1
-        title, _ = art.gallery_meta(key)
-        img = images.drop_card(f"{title} · modèle #{variant}", art.make_abstract(512, key, variant), key=key)
-        file = discord.File(io_bytes(img), filename="drop.png")
+            raise BuildError("Aucun salon de drop configuré (`!build set drop_channel #salon`).")
+        row = self.db.random_asset(guild.id, theme)
+        if row is None:
+            raise BuildError(
+                "Aucune image importée"
+                + (f" pour le thème `{theme}`" if theme else "")
+                + ". Utilise `!import` pour ajouter tes visuels."
+            )
+        data = asset_lib.read_asset(row)
+        image = asset_lib.load_image(row)
+        if data is None or image is None:
+            raise BuildError("Le fichier de cette image est introuvable.")
+        card = images.drop_card(row["title"] or row["theme"], image, key=row["theme"])
+        file = discord.File(io.BytesIO(asset_lib.to_bytes(card)), filename="drop.png")
         e = embed(
-            title="🎁 Drop du jour",
-            description=f"La PFP mise à l'honneur aujourd'hui ✦\n{LINE}\n"
-            f"`!save` sous cette carte pour la garder.\n`!drop` pour en relancer une.",
-            color=art.palette_for(key)[1],
+            title="🎁 Drop",
+            description=f"**{row['title'] or row['theme']}** ✦",
+            color="#8B5CF6",
             image="attachment://drop.png",
         )
-        e.set_footer(text=f"{self.brand} · un drop chaque jour à 10h")
         msg = await channel.send(embed=e, file=file)
         self.db.set_setting(guild.id, last_drop=msg.created_at.date().isoformat())
         return msg
@@ -873,53 +718,46 @@ class BlueprintBuilder:
 # ─────────────────────────────────────────────────────────────────────────
 #  Outils
 # ─────────────────────────────────────────────────────────────────────────
-def io_bytes(img) -> "io.BytesIO":  # noqa: ANN001
-    import io
-
-    return io.BytesIO(art.to_bytes(img))
-
-
-def staff_role_of(guild: discord.Guild, *names: str) -> Optional[discord.Role]:
-    for name in names:
-        role = discord.utils.get(guild.roles, name=name)
-        if role:
-            return role
-    return None
-
-
-async def _upsert_anchor(channel: discord.TextChannel, bot, key: str, embed_obj: discord.Embed, view) -> None:
-    """Publie un message persistant et le remplace à chaque rebuild."""
-    msg_id = int(bot.db.get_meta(f"anchor:{channel.guild.id}:{key}", "0") or 0)
-    if msg_id:
-        try:
-            old = await channel.fetch_message(msg_id)
-            await old.delete()
-        except (discord.NotFound, discord.HTTPException):
-            pass
-    kwargs = {"embed": embed_obj}
-    if view is not None:
-        kwargs["view"] = view
-    msg = await channel.send(**kwargs)
-    bot.db.set_meta(f"anchor:{channel.guild.id}:{key}", str(msg.id))
-
-
-async def _send_intro_once(channel: discord.TextChannel, bot, text: str) -> None:
-    """Panneau d'accueil d'une galerie (une seule fois par salon)."""
-    key = f"intro:{channel.guild.id}:{channel.id}"
-    if bot.db.get_meta(key):
-        return
-    from .ui import GalleryIntroView
-
+def _colour(value: str) -> discord.Colour:
     try:
-        e = embed(
-            title=f"🖼️ Galerie {getattr(bot, 'brand', '') or ''}".strip(),
-            description=f"{text}\n{LINE}\n**Les membres peuvent lire, pas écrire** : "
-            "les publications sont faites par le staff.\n"
-            "Une PFP te plaît ? Clique sur ⭐ pour la recommander au staff, "
-            "ou propose la tienne via **📥・suggestions-pfp**.",
-            color=DEFAULT_COLOR,
+        return discord.Colour.from_str(value)
+    except (ValueError, TypeError):
+        return discord.Colour.default()
+
+
+def _same_kind(channel, kind: str) -> bool:
+    if kind == "text":
+        return isinstance(channel, discord.TextChannel)
+    if kind == "voice":
+        return isinstance(channel, discord.VoiceChannel)
+    if kind == "forum":
+        return isinstance(channel, discord.ForumChannel)
+    return False
+
+
+def _filename_for(reference: str) -> str:
+    name = reference.rsplit("/", 1)[-1]
+    return name if "." in name else f"{name}.png"
+
+
+def _automod_trigger(spec: AutomodSpec):
+    if spec.kind == "keyword":
+        if not spec.keywords:
+            return None
+        return discord.AutoModTrigger(
+            type=discord.AutoModRuleTriggerType.keyword,
+            keyword_filter=list(spec.keywords),
         )
-        await channel.send(embed=e, view=GalleryIntroView())
-        bot.db.set_meta(key, "1")
-    except discord.HTTPException:
-        pass
+    if spec.kind == "mention_spam":
+        return discord.AutoModTrigger(
+            type=discord.AutoModRuleTriggerType.mention_spam,
+            mention_limit=spec.mention_limit,
+        )
+    if spec.kind == "preset":
+        if not spec.presets:
+            return None
+        return discord.AutoModTrigger(
+            type=discord.AutoModRuleTriggerType.keyword_preset,
+            presets=discord.AutoModPresets(**{name: True for name in spec.presets}),
+        )
+    return None

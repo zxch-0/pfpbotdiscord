@@ -1,4 +1,4 @@
-"""Cog social : bienvenue, profil, avis, votes, suggestions automatiques."""
+"""Cog social : profil, votes et suggestions (aucune action automatique)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Optional
 import discord
 from discord.ext import commands
 
-from .. import art, images
+from .. import art, assets as asset_lib, images
 from ..constants import HEX, LINE
 from ..ui import VoteView, embed, error, success
 
@@ -26,13 +26,21 @@ class Social(commands.Cog):
 
     # ── !profile ─────────────────────────────────────────────────────────
     @commands.hybrid_command(name="profile", aliases=["carte", "card"], description="Carte de profil stylisée.")
-    async def profile(self, ctx: commands.Context, membre: Optional[discord.Member] = None) -> None:
+    @discord.app_commands.describe(theme="Palette de la carte")
+    async def profile(
+        self,
+        ctx: commands.Context,
+        membre: Optional[discord.Member] = None,
+        theme: Optional[str] = None,
+    ) -> None:
         if ctx.guild is None:
             await ctx.reply(embed=error("Commande réservée aux serveurs."), mention_author=False)
             return
         membre = membre or ctx.author  # type: ignore[assignment]
         await ctx.defer()
-        key = random.choice(["purple", "sky", "anime_soft"])
+        key = (theme or "violet").strip().lower()
+        if key not in HEX:
+            key = "violet"
         avatar = None
         if self.bot.session:
             avatar = await images.fetch_image(self.bot.session, membre.display_avatar.with_size(512).url)
@@ -71,26 +79,44 @@ class Social(commands.Cog):
 
     # ── !av / avatar déjà dans gallery ───────────────────────────────────
 
-    # ── !vote : PFP de la semaine ────────────────────────────────────────
+    # ── !vote : PFP de la semaine (images importées) ─────────────────────
     @commands.hybrid_command(name="vote", aliases=["sondage-pfp", "concours"], description="Lance un vote de PFP (staff).")
     @commands.has_guild_permissions(manage_messages=True)
     @discord.app_commands.describe(theme="Thème des candidats", candidats="Nombre de candidats (2 à 5)")
     async def vote(self, ctx: commands.Context, theme: Optional[str] = None, candidats: int = 4) -> None:
         if ctx.guild is None:
             return
-        from .gallery import THEME_LABELS, resolve_theme
-
-        key = resolve_theme(theme) or random.choice(list(THEME_LABELS))
+        key = asset_lib.safe_theme(theme) if theme else None
         n = max(2, min(5, candidats))
-        variants = random.sample(range(0, 9999), k=n)
-        sheet = images.candidates_sheet([art.make_abstract(512, key, v) for v in variants])
-        view = VoteView([f"candidat_{i + 1}" for i in range(n)], timeout=300)
+        rows = self.db.list_assets(ctx.guild.id, key, limit=200)
+        if len(rows) < n:
+            await ctx.reply(
+                embed=error(
+                    f"Il faut au moins **{n}** images importées"
+                    + (f" dans `{key}`" if key else "")
+                    + " pour un vote. Utilise `!import`."
+                ),
+                mention_author=False,
+            )
+            return
+        await ctx.defer()
+        chosen = random.sample(rows, k=n)
+        pics = []
+        for row in chosen:
+            image = asset_lib.load_image(row)
+            if image is not None:
+                pics.append(image)
+        if len(pics) < 2:
+            await ctx.reply(embed=error("Les fichiers de ces images sont introuvables."), mention_author=False)
+            return
+        sheet = images.candidates_sheet(pics, columns=len(pics))
+        view = VoteView([f"candidat_{i + 1}" for i in range(len(pics))], timeout=300)
         e = embed(
             title="🗳️ Vote · PFP de la semaine",
-            description=f"Thème : **{THEME_LABELS[key][0]}**\n{LINE}\n"
-            "Clique sur le bouton du **numéro** de ta PFP préférée (2 à 5).\n"
+            description=f"Thème : **{key or 'bibliothèque'}**\n{LINE}\n"
+            "Clique sur le bouton du **numéro** de ta PFP préférée.\n"
             "Vote anonyme, modifiable, résultats à la fin du vote.",
-            color=art.palette_for(key)[1],
+            color=HEX["violet"],
             image="attachment://candidats.png",
         )
         e.set_footer(text=f"Lancement par {ctx.author.display_name} · 5 minutes")
@@ -111,8 +137,7 @@ class Social(commands.Cog):
                     await ctx.send(
                         embed=embed(
                             "🏆 PFP de la semaine",
-                            f"La **PFP {idx + 1}** l'emporte avec **{count}** vote(s) ✦\n"
-                            f"`!pfp {key}` pour en générer d'autres dans ce thème.",
+                            f"La **PFP {idx + 1}** l'emporte avec **{count}** vote(s) ✦",
                             color=HEX["amber"],
                         )
                     )
@@ -126,9 +151,12 @@ class Social(commands.Cog):
     async def suggest(self, ctx: commands.Context, *, idee: str) -> None:
         if ctx.guild is None:
             return
-        channel = next((c for c in ctx.guild.text_channels if "suggestions" in c.name), None)
+        channel = self.bot.builder.channel_for_setting(ctx.guild, "submission_channel")
         if channel is None:
-            await ctx.reply(embed=error("Salon de suggestions introuvable. Lance `!build`."), mention_author=False)
+            await ctx.reply(
+                embed=error("Aucun salon de suggestions : `!build set submission_channel #salon`."),
+                mention_author=False,
+            )
             return
         e = embed(
             title="💡 Nouvelle idée de thème",
@@ -158,8 +186,11 @@ class Social(commands.Cog):
 
     # ── commande de bienvenue manuelle ──────────────────────────────────
     @commands.hybrid_command(name="welcome", description="Souhaite la bienvenue à un membre.")
+    @discord.app_commands.describe(message="Texte affiché sur la carte (facultatif)")
     @commands.has_guild_permissions(manage_messages=True)
-    async def welcome(self, ctx: commands.Context, membre: discord.Member) -> None:
+    async def welcome(
+        self, ctx: commands.Context, membre: discord.Member, *, message: Optional[str] = None
+    ) -> None:
         if ctx.guild is None:
             return
         await ctx.defer()
@@ -171,12 +202,14 @@ class Social(commands.Cog):
             avatar,
             ctx.guild.member_count or 0,
             guild_name=ctx.guild.name,
-            channel_count=len(ctx.guild.channels),
+            message=message or "",
         )
+        description = f"{membre.mention} rejoint le serveur."
+        if message:
+            description = f"{description}\n{LINE}\n{message}"
         e = embed(
             title="🎉 Bienvenue !",
-            description=f"{membre.mention} rejoint la galerie ✦\n"
-            f"{LINE}\nPrends tes rôles dans **🎨・choisis-tes-salons** et présente-toi dans **👋・introductions**.",
+            description=description,
             color=HEX["violet"],
             image="attachment://welcome.png",
         )

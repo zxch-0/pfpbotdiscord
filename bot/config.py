@@ -30,8 +30,7 @@ def _int(name: str, default: int) -> int:
 
 @dataclass(frozen=True)
 class Config:
-    # Nom du serveur de référence : utilisé partout dans le bot (icône, bannière,
-    # messages, embeds) et appliqué au serveur lors du `!build`.
+    # Nom du serveur de référence : utilisé dans les embeds et les cartes.
     brand_name: str = field(default_factory=lambda: os.getenv("SERVER_NAME", "").strip() or DEFAULT_BRAND)
     token: str = field(default_factory=lambda: os.getenv("DISCORD_TOKEN", "").strip())
     guild_id: int = field(default_factory=lambda: _int("GUILD_ID", 0))
@@ -42,7 +41,8 @@ class Config:
     port: int = field(default_factory=lambda: _int("PORT", 8080))
     self_ping_url: str = field(default_factory=lambda: os.getenv("SELF_PING_URL", "").strip())
     log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO").strip().upper())
-    gallery_seed_count: int = field(default_factory=lambda: max(0, min(4, _int("GALLERY_SEED_COUNT", 2))))
+    # Texte de présence du bot. Vide = aucune présence personnalisée.
+    presence: str = field(default_factory=lambda: os.getenv("BOT_PRESENCE", "").strip())
 
     def display_name(self, guild) -> str:  # noqa: ANN001 — discord.Guild, sans importer discord
         """Nom à afficher : le serveur réel si disponible, sinon la marque configurée."""
@@ -56,6 +56,18 @@ class Config:
     @property
     def db_path(self) -> Path:
         return self.data_dir / "pfp_haven.sqlite3"
+
+    @property
+    def builds_dir(self) -> Path:
+        return self.data_dir / "builds"
+
+    @property
+    def assets_dir(self) -> Path:
+        return self.data_dir / "assets"
+
+    @property
+    def branding_dir(self) -> Path:
+        return self.data_dir / "branding"
 
     @property
     def has_token(self) -> bool:

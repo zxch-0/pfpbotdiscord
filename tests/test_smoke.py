@@ -1,6 +1,6 @@
-"""Tests de fumée : on vérifie que le bot démarre, que toutes les
-commandes se chargent et que les générateurs d'images produisent des PNG
-valides. Aucun token Discord n'est nécessaire.
+"""Tests de fumée : build custom, base, images et chargement des cogs.
+
+Aucun token Discord n'est nécessaire.
 
     python -m pytest -q
 """
@@ -22,45 +22,123 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token")
 
 import discord  # noqa: E402
 
-from bot import art, images  # noqa: E402
-from bot.blueprint import BLUEPRINT, STYLE_ROLES  # noqa: E402
+from bot import art, assets, images  # noqa: E402
+from bot import build_editor as editor  # noqa: E402
+from bot.blueprint import BuildError, load_build, parse_build, save_build  # noqa: E402
 from bot.database import Database  # noqa: E402
 
 
-# ── blueprint ────────────────────────────────────────────────────────────
-def test_blueprint_limits():
-    channels = [c for cat in BLUEPRINT for c in cat.channels]
-    assert 30 <= len(channels) <= 200, "le serveur doit rester sous les limites Discord"
-    assert len(BLUEPRINT) <= 50
-    names = [c.name for c in channels]
-    assert len(names) == len(set(names)), "les noms de salons doivent être uniques"
-    for name in names:
-        assert len(name) <= 100
-        assert " " not in name
-    for cat in BLUEPRINT:
-        assert len(cat.channels) <= 50
-    # Les galeries sont bien en lecture seule
-    galleries = [c for c in channels if c.seed_key]
-    assert len(galleries) >= 20
-    assert all(c.write == "staff" for c in galleries)
+# ── build custom ─────────────────────────────────────────────────────────
+def _sample_build() -> dict:
+    data: dict = {"version": 1}
+    owner = editor.add_role(
+        data, "Owner", color="#FBBF24", permissions=["administrator"], hoist=True
+    )
+    member = editor.add_role(data, "Membre", color="#C4B5FD", hoist=False)
+    category = editor.add_category(data, "Accueil")
+    rules = editor.add_channel(data, "Accueil", "regles", "text", topic="Lis les règles")
+    editor.add_channel(data, "Accueil", "general", "text", theme="anime")
+    editor.add_channel(data, "Accueil", "Vocal", "voice")
+    editor.add_channel(data, "Accueil", "Idees", "forum", tags=["Ouvert", "Ferme"])
+    editor.set_permission(data, "regles", "@everyone", {"view_channel": True, "send_messages": False})
+    editor.set_permission(data, "regles", member["key"], {"view_channel": True})
+    editor.set_setting(data, "member_role", member["key"])
+    editor.set_setting(data, "rules_channel", rules["key"])
+    editor.add_message(
+        data, rules["key"], "Règles", "Bienvenue", button="rules", button_label="Accepter"
+    )
+    editor.add_menu(data, rules["key"], "Rôles", "Choisis", [owner["key"], member["key"]])
+    editor.add_emoji(data, "logo", "logo.png")
+    editor.add_automod(data, "Anti-invite", kind="keyword", keywords=["discord.gg/*"], action="block")
+    editor.set_server(data, name="Serveur custom", icon="icon.png")
+    assert category["key"] == "accueil"
+    return data
 
 
-def test_roles_defined():
-    total = sum(len(v) for v in STYLE_ROLES.values())
-    assert total >= 12
-    for group, roles in STYLE_ROLES.items():
-        assert roles and len(roles) <= 25
+def test_build_parse_and_roundtrip(tmp_path: Path):
+    data = _sample_build()
+    spec = parse_build(data)
+    assert spec.summary().startswith("**2** rôles")
+    assert spec.channel_for_theme("anime") is not None
+    assert spec.channel_for_theme("inconnu") is None
+
+    db = Database(tmp_path / "build.db")
+    save_build(db, 42, data)
+    loaded = load_build(db, 42)
+    assert loaded is not None
+    assert loaded.summary() == spec.summary()
+    assert db.get_build(42)
+
+
+def test_build_validation():
+    data = {"version": 1}
+    editor.add_role(data, "Bad", permissions=["permission_inexistante"])
+    with pytest.raises(BuildError):
+        parse_build(data)
+
+    data = {"version": 1}
+    editor.add_category(data, "Cat")
+    editor.add_channel(data, "Cat", "salon", "type_invalide")
+    with pytest.raises(BuildError):
+        parse_build(data)
+
+    data = {"version": 1}
+    editor.add_category(data, "Cat")
+    editor.add_channel(data, "Cat", "salon")
+    editor.set_permission(data, "salon", "@everyone", {"permission_inexistante": True})
+    with pytest.raises(BuildError):
+        parse_build(data)
+
+
+def test_build_button_requires_user_text():
+    """Un bouton du build n'a aucune étiquette par défaut : elle vient de toi."""
+    data: dict = {"version": 1}
+    editor.add_category(data, "Cat")
+    editor.add_channel(data, "Cat", "salon")
+    editor.add_message(data, "salon", "Titre", "Texte", button="rules")
+    with pytest.raises(BuildError):
+        parse_build(data)
+
+    editor.find_message(data, "titre")["button_label"] = "Accepter"
+    spec = parse_build(data)
+    assert spec.messages[0].button == "rules"
+    assert spec.messages[0].button_label == "Accepter"
+
+
+def test_build_settings_only_explicit():
+    """Un réglage absent du build n'est jamais inventé ni écrasé."""
+    data: dict = {"version": 1}
+    editor.add_role(data, "Membre")
+    editor.add_category(data, "Cat")
+    editor.add_channel(data, "Cat", "regles")
+    editor.set_setting(data, "member_role", "membre")
+    spec = parse_build(data)
+    assert spec.settings.configured == frozenset({"member_role"})
+    assert "rules_channel" not in spec.settings.configured
+
+
+def test_build_editor_unique_keys():
+    data: dict = {"version": 1}
+    a = editor.add_role(data, "Membre")
+    b = editor.add_role(data, "Membre 2")
+    assert a["key"] != b["key"]
+    cat = editor.add_category(data, "Cat")
+    ch = editor.add_channel(data, cat["key"], "general")
+    assert editor.find_channel(data, ch["key"])[1]["name"] == "general"
+    editor.remove_channel(data, ch["key"])
+    assert editor.find_channel(data, ch["key"]) is None
 
 
 # ── base de données ──────────────────────────────────────────────────────
 def test_database_roundtrip(tmp_path: Path):
     db = Database(tmp_path / "test.db")
     db.ensure_guild(42)
-    db.set_setting(42, drop_channel=123, log_channel=456)
+    db.set_setting(42, drop_channel=123, log_channel=456, muted_role=789)
     row = db.get_guild(42)
     assert row["drop_channel"] == 123
+    assert row["muted_role"] == 789
 
-    item_id = db.add_item(42, 999, 1, "Test", "purple", 3)
+    item_id = db.add_item(42, 999, 1, "Test")
     assert item_id > 0
     assert db.count_items(42) == 1
     assert db.count_items(42, 999) == 1
@@ -83,11 +161,54 @@ def test_database_roundtrip(tmp_path: Path):
 
     db.set_meta("k", "v")
     assert db.get_meta("k") == "v"
+
+    db.set_build_object(42, "role", "owner", 100)
+    assert db.get_build_object(42, "role", "owner")["discord_id"] == 100
+    assert len(db.build_objects(42, "role")) == 1
+    db.delete_build_object(42, "role", "owner")
+    assert db.get_build_object(42, "role", "owner") is None
+
     db.reset_guild(42)
     assert db.get_guild(42) is None
 
 
-# ── images ───────────────────────────────────────────────────────────────
+# ── bibliothèque d'images importées ─────────────────────────────────────
+def _png_bytes(color=(255, 0, 0), size=(64, 64)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_assets_import_and_random(tmp_path: Path, monkeypatch):
+    from bot.config import CONFIG
+
+    monkeypatch.setattr(CONFIG.__class__, "data_dir", property(lambda self: tmp_path), raising=False)
+    db = Database(tmp_path / "assets.db")
+    first = assets.store_bytes(db, 1, "Anime", _png_bytes(), "rouge.png", title="Rouge", author_id=7)
+    second = assets.store_bytes(db, 1, "anime", _png_bytes((0, 0, 255)), "bleu.png", title="Bleu")
+    assert first > 0 and second > first
+    assert db.count_assets(1) == 2
+    assert db.count_assets(1, "anime") == 2
+    assert {name for name, _ in db.asset_themes(1)} == {"anime"}
+    assert db.random_asset(1, "anime") is not None
+    row = db.get_asset(first, 1)
+    assert assets.asset_path(row).is_file()
+    assert assets.load_image(row).size == (64, 64)
+    assert assets.delete_asset(db, 1, first) is True
+    assert db.count_assets(1) == 1
+    assert not assets.asset_path(row).exists()
+
+
+def test_asset_rejects_non_image(tmp_path: Path, monkeypatch):
+    from bot.config import CONFIG
+
+    monkeypatch.setattr(CONFIG.__class__, "data_dir", property(lambda self: tmp_path), raising=False)
+    db = Database(tmp_path / "assets.db")
+    with pytest.raises(ValueError):
+        assets.store_bytes(db, 1, "test", b"pas une image", "fake.png")
+
+
+# ── images (uniquement à partir de fichiers fournis) ────────────────────
 def _assert_png(raw: bytes) -> Image.Image:
     assert raw[:8] == b"\x89PNG\r\n\x1a\n"
     assert len(raw) < 8 * 1024 * 1024
@@ -95,78 +216,53 @@ def _assert_png(raw: bytes) -> Image.Image:
 
 
 def test_art_outputs():
-    icon = _assert_png(art.to_bytes(art.make_icon(512)))
-    assert icon.size == (512, 512)
-    banner = _assert_png(art.to_bytes(art.make_banner(960, 540)))
-    assert banner.size == (960, 540)
-    pfp = _assert_png(art.to_bytes(art.make_abstract(512, "purple", 4)))
-    assert pfp.size == (512, 512)
-    frame = _assert_png(art.to_bytes(art.make_avatar_frame(art.make_abstract(256, "sky", 1), 640, "sky")))
+    base = Image.new("RGB", (256, 256), (120, 80, 200))
+    frame = _assert_png(art.to_bytes(art.make_avatar_frame(base, 640, "purple")))
     assert frame.size == (640, 640)
-    emoji = _assert_png(art.emoji_png("sparkle"))
-    assert emoji.size == (128, 128)
-
-
-def test_abstracts_are_deterministic():
-    a = art.to_bytes(art.make_abstract(128, "red", 7))
-    b = art.to_bytes(art.make_abstract(128, "red", 7))
-    c = art.to_bytes(art.make_abstract(128, "red", 8))
-    assert a == b
-    assert a != c
+    placeholder = images.placeholder_avatar(128)
+    assert placeholder.size == (128, 128)
 
 
 def test_cards():
-    av = art.make_abstract(256, "anime_soft", 2)
-    welcome = _assert_png(art.to_bytes(images.welcome_card("Zxch", av, 100)))
+    avatar = Image.new("RGB", (256, 256), (200, 120, 80))
+    welcome = _assert_png(art.to_bytes(images.welcome_card("Zxch", avatar, 100)))
     assert welcome.size == (1024, 512)
     profile = _assert_png(
         art.to_bytes(
-            images.profile_card("Zxch", av, tag="Artiste", stats=[("PFP", "12"), ("Drops", "3")])
+            images.profile_card("Zxch", avatar, tag="Artiste", stats=[("PFP", "12"), ("Drops", "3")])
         )
     )
     assert profile.size == (1024, 512)
-    drop = _assert_png(art.to_bytes(images.drop_card("Test", av)))
+    drop = _assert_png(art.to_bytes(images.drop_card("Test", avatar)))
     assert drop.size == (1024, 640)
-    grid = _assert_png(art.to_bytes(images.collage([av] * 4, size=512, columns=2)))
+    grid = _assert_png(art.to_bytes(images.collage([avatar] * 4, size=512, columns=2)))
     assert grid.size[0] == 512
 
 
 def test_cards_handle_exotic_names():
-    """Les emojis et caractères exotiques ne doivent pas casser le rendu."""
     raw = art.to_bytes(images.welcome_card("✦λ★🖤『Zxch』", None, 3))
     assert _assert_png(raw)
 
 
-def test_arabic_rendering():
-    """Le nom arabe du serveur doit être rendu avec Noto Sans Arabic (pas de tofu)."""
-    from bot.constants import BRAND_NAME, OPTIN_CATEGORIES
+def test_no_generated_pfp_engine():
+    """Les générateurs de visuels d'exemple ont été retirés."""
+    assert not hasattr(art, "make_abstract")
+    assert not hasattr(art, "make_icon")
+    assert not hasattr(art, "make_banner")
+    assert not hasattr(art, "emoji_png")
 
-    assert "زاك" in BRAND_NAME
+
+def test_arabic_rendering():
     rendered, script = art.prepare("زاك (pfps)")
     assert script == "arabic"
     assert art.is_rtl("زاك")
     f = art.font(48, "black", "arabic")
     assert f.getname()[0].startswith("Noto Sans Arabic")
-    # Chaque forme de présentation nécessaire est bien dans la police
     from fontTools.ttLib import TTFont  # noqa: PLC0415 — dépendance de test optionnelle
 
     cmap = TTFont(art.FONT_DIR / art._ARABIC_FONTS["black"]).getBestCmap()
     for ch in rendered.replace(" ", ""):
         assert ord(ch) in cmap, f"glyphe manquant : {ch!r}"
-    # Le panneau « choisis tes salons » couvre toutes les catégories opt-in
-    assert 5 <= len(OPTIN_CATEGORIES) <= 9
-
-
-def test_channel_picker_view():
-    from bot.constants import OPTIN_CATEGORIES
-    from bot.ui import ChannelPickerView
-
-    view = ChannelPickerView()
-    ids = [item.custom_id for item in view.children]
-    assert len(ids) == len(OPTIN_CATEGORIES) + 1
-    assert {f"pfp_optin_{k}" for k in OPTIN_CATEGORIES} <= set(ids)
-    assert all(item.row <= 4 for item in view.children)
-    assert len(view.children) <= 25
 
 
 def test_gradient_no_banding_artifacts():
@@ -174,12 +270,14 @@ def test_gradient_no_banding_artifacts():
     assert img.size == (256, 256)
     img = art.gradient((256, 256), ["#8B5CF6", "#F472B6"], angle=90)
     assert img.getpixel((5, 250)) != img.getpixel((5, 5))
-    # Un dégradé vertical doit varier sur toute la hauteur
     column = {img.getpixel((128, y)) for y in range(256)}
     assert len(column) > 40
 
 
 # ── chargement du bot ────────────────────────────────────────────────────
+COGS = ("build", "gallery", "social", "admin", "help")
+
+
 def test_all_cogs_load(monkeypatch, tmp_path: Path):
     import main as entry
 
@@ -188,7 +286,7 @@ def test_all_cogs_load(monkeypatch, tmp_path: Path):
     bot.db = Database(tmp_path / "bot.db")
 
     async def run() -> list[str]:
-        for cog in ("gallery", "social", "admin", "events", "help"):
+        for cog in COGS:
             await bot.load_extension(f"bot.cogs.{cog}")
         names = sorted(c.name for c in bot.commands)
         await bot.http.close()
@@ -196,11 +294,11 @@ def test_all_cogs_load(monkeypatch, tmp_path: Path):
 
     names = asyncio.run(run())
     expected = {
-        "pfp", "gallery", "themes", "save", "collection", "build", "buildroles",
-        "help", "profile", "vote", "submit",
+        "pfp", "gallery", "themes", "save", "collection", "build", "help",
+        "profile", "vote", "submit", "import", "assets", "delasset",
     }
     assert expected <= set(names), f"commandes manquantes : {expected - set(names)}"
-    assert len(names) >= 30
+    assert len(names) >= 40
 
 
 def test_slash_commands_have_descriptions():
@@ -209,20 +307,35 @@ def test_slash_commands_have_descriptions():
     bot = entry.PfpBot()
 
     async def run() -> list[discord.app_commands.AppCommand]:
-        for cog in ("gallery", "social", "admin", "events", "help"):
+        for cog in COGS:
             await bot.load_extension(f"bot.cogs.{cog}")
         cmds = list(bot.tree.get_commands())
         await bot.http.close()
         return cmds
 
     cmds = asyncio.run(run())
-    assert len(cmds) >= 30
+    assert len(cmds) >= 20
     for cmd in cmds:
         assert cmd.description, f"la commande /{cmd.name} n'a pas de description"
 
 
+def test_build_subcommands_registered():
+    import main as entry
+
+    bot = entry.PfpBot()
+
+    async def run():
+        await bot.load_extension("bot.cogs.build")
+        build = next(c for c in bot.tree.get_commands() if c.name == "build")
+        names = {c.name for c in build.commands}
+        await bot.http.close()
+        return names
+
+    names = asyncio.run(run())
+    assert {"apply", "prune", "show", "reset", "role", "category", "channel", "perm", "set", "message", "menu", "server", "emoji", "automod"} <= names
+
+
 def test_render_blueprint_is_valid():
-    """render.yaml doit rester un blueprint Render valide."""
     yaml = pytest.importorskip("yaml")
     data = yaml.safe_load((ROOT / "render.yaml").read_text())
     services = data["services"]

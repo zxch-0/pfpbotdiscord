@@ -21,10 +21,9 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     rules_channel   INTEGER,
     member_role     INTEGER,
     staff_role      INTEGER,
-    announce_role   INTEGER,
     submission_channel INTEGER,
     roles_channel   INTEGER,
-    drop_hour       INTEGER DEFAULT 10,
+    muted_role      INTEGER,
     last_drop       TEXT,
     last_drop_key   TEXT,
     build_version   INTEGER DEFAULT 0,
@@ -37,10 +36,8 @@ CREATE TABLE IF NOT EXISTS gallery_items (
     channel_id  INTEGER NOT NULL,
     message_id  INTEGER,
     title       TEXT,
-    seed_key    TEXT,
-    variant     INTEGER DEFAULT 0,
     author_id   INTEGER,
-    source      TEXT DEFAULT 'seed',
+    source      TEXT DEFAULT 'user',
     created_at  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_items_guild ON gallery_items(guild_id);
@@ -97,6 +94,35 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- Bibliothèque d'images importées par l'utilisateur (aucun visuel généré).
+CREATE TABLE IF NOT EXISTS assets (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id   INTEGER NOT NULL,
+    theme      TEXT NOT NULL DEFAULT 'general',
+    filename   TEXT NOT NULL,
+    title      TEXT,
+    author_id  INTEGER,
+    created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_assets_guild ON assets(guild_id, theme);
+
+-- Correspondance entre les clés stables du build (commandes) et les objets Discord.
+CREATE TABLE IF NOT EXISTS build_objects (
+    guild_id   INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    discord_id INTEGER NOT NULL,
+    parent_id  INTEGER,
+    PRIMARY KEY (guild_id, kind, key)
+);
+
+-- Configuration du build custom (pilotée par les commandes Discord).
+CREATE TABLE IF NOT EXISTS builds (
+    guild_id   INTEGER PRIMARY KEY,
+    data       TEXT NOT NULL,
+    updated_at TEXT
+);
 """
 
 
@@ -120,6 +146,7 @@ class Database:
         for name, ddl in (
             ("submission_channel", "INTEGER"),
             ("roles_channel", "INTEGER"),
+            ("muted_role", "INTEGER"),
             ("last_drop_key", "TEXT"),
             ("build_version", "INTEGER DEFAULT 0"),
         ):
@@ -178,16 +205,14 @@ class Database:
         channel_id: int,
         message_id: int,
         title: str,
-        seed_key: str = "",
-        variant: int = 0,
         author_id: Optional[int] = None,
-        source: str = "seed",
+        source: str = "user",
     ) -> int:
         with self._lock, self._conn() as conn:
             cur = conn.execute(
-                "INSERT INTO gallery_items (guild_id, channel_id, message_id, title, seed_key, variant, author_id, source, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (guild_id, channel_id, message_id, title, seed_key, variant, author_id, source, utcnow()),
+                "INSERT INTO gallery_items (guild_id, channel_id, message_id, title, author_id, source, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (guild_id, channel_id, message_id, title, author_id, source, utcnow()),
             )
             return int(cur.lastrowid or 0)
 
@@ -359,7 +384,138 @@ class Database:
     def get_meta(self, key: str, default: str = "") -> str:
         return str(self.scalar("SELECT value FROM meta WHERE key = ?", (key,), default))
 
+    # ── bibliothèque d'images importées ─────────────────────────────────
+    def add_asset(
+        self,
+        guild_id: int,
+        theme: str,
+        filename: str,
+        title: str = "",
+        author_id: Optional[int] = None,
+    ) -> int:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO assets (guild_id, theme, filename, title, author_id, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (guild_id, theme, filename, title, author_id, utcnow()),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_asset(self, asset_id: int, guild_id: Optional[int] = None) -> Optional[sqlite3.Row]:
+        if guild_id is None:
+            rows = self.query("SELECT * FROM assets WHERE id = ?", (asset_id,))
+        else:
+            rows = self.query(
+                "SELECT * FROM assets WHERE id = ? AND guild_id = ?", (asset_id, guild_id)
+            )
+        return rows[0] if rows else None
+
+    def list_assets(
+        self, guild_id: int, theme: Optional[str] = None, limit: int = 50, offset: int = 0
+    ) -> list[sqlite3.Row]:
+        if theme:
+            return self.query(
+                "SELECT * FROM assets WHERE guild_id = ? AND theme = ?"
+                " ORDER BY id DESC LIMIT ? OFFSET ?",
+                (guild_id, theme, limit, offset),
+            )
+        return self.query(
+            "SELECT * FROM assets WHERE guild_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (guild_id, limit, offset),
+        )
+
+    def count_assets(self, guild_id: int, theme: Optional[str] = None) -> int:
+        if theme:
+            return int(
+                self.scalar(
+                    "SELECT COUNT(*) FROM assets WHERE guild_id = ? AND theme = ?",
+                    (guild_id, theme),
+                    0,
+                )
+            )
+        return int(self.scalar("SELECT COUNT(*) FROM assets WHERE guild_id = ?", (guild_id,), 0))
+
+    def random_asset(self, guild_id: int, theme: Optional[str] = None) -> Optional[sqlite3.Row]:
+        if theme:
+            rows = self.query(
+                "SELECT * FROM assets WHERE guild_id = ? AND theme = ? ORDER BY RANDOM() LIMIT 1",
+                (guild_id, theme),
+            )
+        else:
+            rows = self.query(
+                "SELECT * FROM assets WHERE guild_id = ? ORDER BY RANDOM() LIMIT 1", (guild_id,)
+            )
+        return rows[0] if rows else None
+
+    def asset_themes(self, guild_id: int) -> list[tuple[str, int]]:
+        rows = self.query(
+            "SELECT theme, COUNT(*) AS n FROM assets WHERE guild_id = ?"
+            " GROUP BY theme ORDER BY n DESC, theme",
+            (guild_id,),
+        )
+        return [(str(r["theme"]), int(r["n"])) for r in rows]
+
+    def delete_asset(self, asset_id: int, guild_id: int) -> Optional[sqlite3.Row]:
+        row = self.get_asset(asset_id, guild_id)
+        if row is None:
+            return None
+        self.execute("DELETE FROM assets WHERE id = ? AND guild_id = ?", (asset_id, guild_id))
+        return row
+
+    # ── correspondances du build custom ───────────────────────────────
+    def set_build_object(
+        self, guild_id: int, kind: str, key: str, discord_id: int, parent_id: Optional[int] = None
+    ) -> None:
+        self.execute(
+            "INSERT OR REPLACE INTO build_objects (guild_id, kind, key, discord_id, parent_id)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (guild_id, kind, key, discord_id, parent_id),
+        )
+
+    def get_build_object(self, guild_id: int, kind: str, key: str) -> Optional[sqlite3.Row]:
+        rows = self.query(
+            "SELECT * FROM build_objects WHERE guild_id = ? AND kind = ? AND key = ?",
+            (guild_id, kind, key),
+        )
+        return rows[0] if rows else None
+
+    def build_objects(self, guild_id: int, kind: Optional[str] = None) -> list[sqlite3.Row]:
+        if kind:
+            return self.query(
+                "SELECT * FROM build_objects WHERE guild_id = ? AND kind = ?", (guild_id, kind)
+            )
+        return self.query("SELECT * FROM build_objects WHERE guild_id = ?", (guild_id,))
+
+    def delete_build_object(self, guild_id: int, kind: str, key: str) -> None:
+        self.execute(
+            "DELETE FROM build_objects WHERE guild_id = ? AND kind = ? AND key = ?",
+            (guild_id, kind, key),
+        )
+
+    # ── build custom (configuration pilotée par commandes) ──────────────
+    def get_build(self, guild_id: int) -> Optional[str]:
+        return self.scalar("SELECT data FROM builds WHERE guild_id = ?", (guild_id,), None)
+
+    def set_build(self, guild_id: int, data: str) -> None:
+        self.execute(
+            "INSERT OR REPLACE INTO builds (guild_id, data, updated_at) VALUES (?, ?, ?)",
+            (guild_id, data, utcnow()),
+        )
+
+    def delete_build(self, guild_id: int) -> None:
+        self.execute("DELETE FROM builds WHERE guild_id = ?", (guild_id,))
+
     def reset_guild(self, guild_id: int) -> None:
-        for table in ("gallery_items", "collections", "submissions", "warnings", "birthdays", "counters"):
+        for table in (
+            "gallery_items",
+            "collections",
+            "submissions",
+            "warnings",
+            "birthdays",
+            "counters",
+            "assets",
+            "build_objects",
+            "builds",
+        ):
             self.execute(f"DELETE FROM {table} WHERE guild_id = ?", (guild_id,))
         self.execute("DELETE FROM guild_settings WHERE guild_id = ?", (guild_id,))
