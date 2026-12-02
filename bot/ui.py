@@ -333,6 +333,7 @@ PAGES: list[tuple[str, str]] = [
         "`!post [thème] [image] [titre]` · publie ta PFP (staff)\n"
         "`!warn` · `!warnings` · `!clearwarns`\n"
         "`!mute` · `!unmute` · `!lock` · `!purge [n]`\n"
+        "`!wipe` · supprime tous les salons (confirmation par nom)\n"
         "`!export` · exporte les données\n"
         "`!reset` · réinitialise les données du bot",
     ),

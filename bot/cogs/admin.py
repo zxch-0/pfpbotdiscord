@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+import re
 from typing import Optional
 
 import discord
 from discord.ext import commands
 
-from .. import art
+from .. import art, cleanup
 from ..config import CONFIG
 from ..constants import HEX, LINE
 from ..ui import embed, error, info, success, warning
@@ -149,6 +151,130 @@ class Admin(commands.Cog):
             return
         n = self.db.clear_warnings(ctx.guild.id, membre.id)
         await ctx.reply(embed=success(f"{n} avertissement(s) effacé(s) pour {membre.mention}."), mention_author=False)
+
+    # ── suppression massive des salons ───────────────────────────────────
+    def _kept_channels(self, guild: discord.Guild, raw: Optional[str]) -> list:
+        """Résout `garder` : mentions `<#id>`, identifiants ou noms de salons."""
+        if not raw:
+            return []
+        kept: list = []
+        for part in re.split(r"[,;]", raw):
+            part = part.strip()
+            if not part:
+                continue
+            match = re.match(r"^<#(\d+)>$", part)
+            channel = None
+            if match:
+                channel = guild.get_channel(int(match.group(1)))
+            elif part.isdigit():
+                channel = guild.get_channel(int(part))
+            else:
+                name = part.lstrip("#").strip().lower()
+                channel = discord.utils.find(lambda c: c.name.lower() == name, guild.channels)
+            if channel is not None and channel not in kept:
+                kept.append(channel)
+        return kept
+
+    @commands.hybrid_command(
+        name="wipe",
+        aliases=["nuke", "wipechannels", "supprimer-salons"],
+        description="Supprime TOUS les salons du serveur (confirmation par nom).",
+    )
+    @commands.has_guild_permissions(administrator=True)
+    @discord.app_commands.describe(
+        confirmer="Nom exact du serveur, pour confirmer la suppression",
+        garder="Salons à conserver (mentions, IDs ou noms séparés par des virgules)",
+    )
+    async def wipe(
+        self,
+        ctx: commands.Context,
+        confirmer: Optional[str] = None,
+        *,
+        garder: Optional[str] = None,
+    ) -> None:
+        if ctx.guild is None:
+            await ctx.reply(embed=error("Commande réservée aux serveurs."), mention_author=False)
+            return
+        guild = ctx.guild
+        kept = self._kept_channels(guild, garder)
+        targets = cleanup.plan_deletions(guild.channels, [channel.id for channel in kept])
+        kept_text = ", ".join(channel.mention for channel in kept) or "aucun"
+
+        if confirmer is None or confirmer.strip().lower() != guild.name.strip().lower():
+            if confirmer is not None:
+                await ctx.reply(
+                    embed=error(
+                        f"Confirmation invalide : écris exactement `{guild.name}` "
+                        "pour supprimer les salons."
+                    ),
+                    mention_author=False,
+                )
+                return
+            await ctx.reply(
+                embed=warning(
+                    f"Cette commande va supprimer **{len(targets)}** salon(s) de "
+                    f"**{guild.name}** :\n{cleanup.summary(targets)}\n{LINE}\n"
+                    f"Conservés : {kept_text}\n"
+                    f"Rien n'est supprimé sans confirmation.\n"
+                    f'Relance avec `!wipe confirmer:"{guild.name}"`.',
+                    title="⚠️ Suppression de tous les salons",
+                ),
+                mention_author=False,
+            )
+            return
+
+        if not targets:
+            await ctx.reply(embed=info("Aucun salon à supprimer."), mention_author=False)
+            return
+
+        await ctx.defer()
+        deleted = 0
+        failed: list[str] = []
+        # Petits lots : évite de saturer le rate limit de suppression.
+        for index in range(0, len(targets), 3):
+            batch = targets[index : index + 3]
+            results = await asyncio.gather(
+                *(channel.delete(reason=f"!wipe par {ctx.author}") for channel in batch),
+                return_exceptions=True,
+            )
+            for channel, result in zip(batch, results):
+                if isinstance(result, BaseException):
+                    failed.append(channel.name)
+                else:
+                    deleted += 1
+            await asyncio.sleep(0.6)
+
+        e = embed(
+            title="🧨 Salons supprimés",
+            description=(
+                f"**{deleted}** salon(s) supprimé(s) sur {len(targets)} demandé(s).\n"
+                f"Conservés : {kept_text}"
+            ),
+            color=HEX["rose"] if failed else HEX["mint"],
+        )
+        if failed:
+            e.add_field(
+                name="❌ Non supprimés",
+                value="\n".join(f"• {name}" for name in failed[:15])[:1024],
+                inline=False,
+            )
+        # Le salon d'origine peut avoir disparu : rapport dans les logs, dans un
+        # salon conservé, sinon en message privé.
+        destination = self.bot.builder.channel_for_setting(guild, "log_channel")
+        if not isinstance(destination, discord.TextChannel):
+            destination = next(
+                (c for c in kept if isinstance(c, discord.TextChannel)), None
+            )
+        if destination is not None:
+            try:
+                await destination.send(embed=e)
+                return
+            except discord.HTTPException:
+                pass
+        try:
+            await ctx.author.send(embed=e)
+        except discord.HTTPException:
+            pass
 
     @commands.hybrid_command(name="purge", aliases=["clear"], description="Supprime des messages.")
     @commands.has_guild_permissions(manage_messages=True)

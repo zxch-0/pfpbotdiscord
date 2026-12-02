@@ -227,6 +227,7 @@ message à jour sur place, sans le reposter.
 | `!setlog` · `!setdrop` · `!setgallery` · `!setsubmit` | Cibler un salon rapidement |
 | `!warn` · `!warnings` · `!clearwarns` | Avertissements |
 | `!mute` · `!unmute` · `!lock` · `!purge [n]` | Modération |
+| `!wipe confirmer:"<nom du serveur>" [garder:#salon,…]` | Supprime **tous** les salons du serveur (aperçu puis confirmation par le nom exact) |
 | `!export` | Exporte les données en JSON |
 | `!reset confirmer:oui` | Réinitialise les données du bot |
 | `!ping` · `!invite` · `!help` | Utilitaires |
@@ -315,6 +316,20 @@ stable permet de renommer sans recréer.
 
 **Comment supprimer un salon ?**
 `!build channel remove <réf>` puis `!build prune confirmer:oui`.
+
+**Comment repartir de zéro ?**
+`!wipe` affiche d'abord combien de salons seraient supprimés (et lesquels tu
+gardes), sans rien toucher. Pour supprimer réellement tous les salons :
+
+```text
+!wipe
+!wipe confirmer:"<nom exact du serveur>" garder:#logs
+```
+
+Les catégories partent en dernier, les salons listés dans `garder` sont
+conservés, et le rapport final est envoyé dans le salon de logs (ou dans un
+salon conservé, sinon en message privé) — puisque le salon d'origine peut
+avoir disparu.
 
 **D'où viennent les images de `!pfp` ?**
 Uniquement de ta bibliothèque : `!import <thème>` avec tes images jointes.

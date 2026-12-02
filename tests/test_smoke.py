@@ -90,6 +90,30 @@ def test_build_validation():
         parse_build(data)
 
 
+def test_wipe_plan_orders_and_keeps():
+    """Tous les salons partent, catégories en dernier, `garder` est respecté."""
+    from types import SimpleNamespace
+
+    from bot import cleanup
+
+    text = SimpleNamespace(id=1, name="general", type=discord.ChannelType.text)
+    voice = SimpleNamespace(id=2, name="vocal", type=discord.ChannelType.voice)
+    forum = SimpleNamespace(id=3, name="idees", type=discord.ChannelType.forum)
+    category = SimpleNamespace(id=4, name="Accueil", type=discord.ChannelType.category)
+    keep = SimpleNamespace(id=5, name="logs", type=discord.ChannelType.text)
+
+    plan = cleanup.plan_deletions([text, category, voice, forum, keep], [keep.id])
+    assert keep not in plan
+    assert plan[-1] is category
+    assert {c.id for c in plan} == {1, 2, 3, 4}
+
+    assert cleanup.summary(plan) == (
+        "**1** salon texte · **1** salon vocal · **1** forum · **1** catégorie"
+    )
+    assert cleanup.summary([text, text]) == "**2** salons texte"
+    assert cleanup.summary([]) == ""
+
+
 def test_build_button_requires_user_text():
     """Un bouton du build n'a aucune étiquette par défaut : elle vient de toi."""
     data: dict = {"version": 1}
