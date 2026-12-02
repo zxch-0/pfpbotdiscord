@@ -383,3 +383,104 @@ def test_env_example_exists():
 def test_requirements_pinned():
     text = (ROOT / "requirements.txt").read_text().lower()
     assert "discord" in text and "pillow" in text
+
+# ── build automatique ────────────────────────────────────────────────────
+def test_autobuild_preset_design():
+    from bot import preset
+    from bot.blueprint import SPACE_FILLER, discord_channel_name
+
+    assert preset.fraktur("Règles") == "𝕽è𝖌𝖑𝖊𝖘"
+    assert preset.styled("📕", "Règles") == ".ᐟ.ᐟ | 📕𝕽è𝖌𝖑𝖊𝖘"
+
+    # Les salons textuels n'acceptent pas les espaces : le remplissage U+3164
+    # garde exactement le même visuel tout en étant accepté par Discord.
+    text_name = discord_channel_name(preset.styled("📕", "Règles"), "text")
+    assert " " not in text_name
+    assert text_name == ".ᐟ.ᐟ | 📕𝕽è𝖌𝖑𝖊𝖘".replace(" ", SPACE_FILLER)
+    assert discord_channel_name(preset.styled("🔊", "Salon vocal"), "voice") == ".ᐟ.ᐟ | 🔊𝕾𝖆𝖑𝖔𝖓 𝖛𝖔𝖈𝖆𝖑"
+
+
+def test_autobuild_preset_valid_without_pfp_channels():
+    from bot import preset
+
+    spec = parse_build(preset.build_preset())
+    assert spec.categories
+    assert spec.roles
+    names = [c.name for cat in spec.categories for c in cat.channels]
+    assert any("𝕽è𝖌𝖑𝖊𝖘" in name for name in names)
+    # Les salons PFP sont volontairement laissés à l'utilisateur.
+    assert not any("pfp" in name.lower() for name in names)
+    assert not any("galerie" in name.lower() for name in names)
+    assert all(name.startswith(preset.PREFIX) for name in names)
+    assert spec.settings.member_role == "membre"
+    assert spec.settings.rules_channel == "regles"
+    assert spec.messages[0].button == "rules"
+
+
+def test_autobuild_install_once(tmp_path: Path):
+    from bot import autobuild, preset
+
+    db = Database(tmp_path / "auto.db")
+    assert autobuild.should_install(db, 7) is True
+    save_build(db, 7, preset.build_preset())
+    assert autobuild.should_install(db, 7) is False
+
+    other = Database(tmp_path / "auto2.db")
+    autobuild.set_enabled(other, 8, False)
+    assert autobuild.is_enabled(other, 8) is False
+    assert autobuild.should_install(other, 8) is False
+    autobuild.mark_done(other, 9)
+    assert autobuild.should_install(other, 9) is False
+
+
+def test_autobuild_command_registered():
+    import main as entry
+
+    bot = entry.PfpBot()
+
+    async def run():
+        await bot.load_extension("bot.cogs.build")
+        auto = next(c for c in bot.tree.get_commands() if c.name == "autobuild")
+        names = {c.name for c in auto.commands}
+        await bot.http.close()
+        return names
+
+    names = asyncio.run(run())
+    assert {"install", "on", "off", "show"} <= names
+
+
+def test_autobuild_installs_on_ready(monkeypatch, tmp_path: Path):
+    """Le bot installe le build tout seul, sans commande, une seule fois."""
+    from types import SimpleNamespace
+
+    from bot import autobuild
+    from bot.blueprint import load_build
+    from bot.builder import BuildReport
+
+    db = Database(tmp_path / "auto.db")
+    calls: list[int] = []
+
+    class FakeBuilder:
+        def __init__(self, bot):
+            self.report = BuildReport(roles=1, categories=1, channels=1)
+
+        async def run(self, guild, *, prune=False):
+            calls.append(guild.id)
+            return self.report
+
+    monkeypatch.setattr(autobuild, "BlueprintBuilder", FakeBuilder)
+    bot = SimpleNamespace(db=db, builder=None)
+    perms = SimpleNamespace(manage_channels=True, manage_roles=True)
+    guild = SimpleNamespace(
+        id=123,
+        name="Test",
+        me=SimpleNamespace(guild_permissions=perms),
+    )
+
+    first = asyncio.run(autobuild.install(bot, guild))
+    second = asyncio.run(autobuild.install(bot, guild))
+
+    assert first is True
+    assert second is False
+    assert calls == [123]
+    assert load_build(db, 123) is not None

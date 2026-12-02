@@ -23,6 +23,7 @@ from discord.ext import commands
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from bot import autobuild  # noqa: E402
 from bot.builder import BlueprintBuilder  # noqa: E402
 from bot.config import CONFIG  # noqa: E402
 from bot.database import Database  # noqa: E402
@@ -187,6 +188,7 @@ class PfpBot(commands.Bot):
         self.tree.on_error = self.on_app_command_error
         self._views: dict[str, discord.ui.View] = {}
         self._custom_views_ready = False
+        self._autobuild_done = False
 
     # ── cycle de vie ─────────────────────────────────────────────────────
     async def setup_hook(self) -> None:
@@ -233,6 +235,24 @@ class PfpBot(commands.Bot):
             await self.change_presence(
                 activity=discord.Activity(type=discord.ActivityType.watching, name=CONFIG.presence)
             )
+        if not self._autobuild_done:
+            self._autobuild_done = True
+            self.loop.create_task(self._auto_build_startup())
+
+    async def _auto_build_startup(self) -> None:
+        """Build automatique des serveurs sans configuration (aucune commande)."""
+        await self.wait_until_ready()
+        try:
+            count = await autobuild.install_missing(self)
+            if count:
+                log.info("Build automatique installé sur %s serveur(s).", count)
+        except Exception:
+            log.exception("Build automatique au démarrage impossible")
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        """Le bot construit le serveur dès qu'il est invité."""
+        log.info("Nouveau serveur : %s (%s) — build automatique", guild.name, guild.id)
+        autobuild.install_task(self, guild)
 
     async def close(self) -> None:
         try:

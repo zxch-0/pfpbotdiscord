@@ -369,7 +369,7 @@ class HelpView(discord.ui.View):
             description=f"{body}\n{LINE}\n`{self.prefix}help` pour revoir ce menu.",
             color=HEX["violet"],
         )
-        e.set_footer(text=f"{CONFIG.brand} · build 100% custom")
+        e.set_footer(text=f"{CONFIG.brand} · build automatique + custom")
         return e
 
     @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
