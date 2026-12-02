@@ -1,16 +1,16 @@
-"""Commandes d'administration : build, réparation, réglages, modération, logs."""
+"""Commandes d'administration : réglages, modération, publication."""
 
 from __future__ import annotations
 
+import asyncio
 import io
-import random
+import re
 from typing import Optional
 
 import discord
 from discord.ext import commands
 
-from .. import art
-from ..builder import BlueprintBuilder
+from .. import art, cleanup
 from ..config import CONFIG
 from ..constants import HEX, LINE
 from ..ui import embed, error, info, success, warning
@@ -26,116 +26,12 @@ class Admin(commands.Cog):
     def db(self):
         return self.bot.db
 
-    # ── construction ─────────────────────────────────────────────────────
-    @commands.hybrid_command(name="build", aliases=["setup", "construire"], description="Construit le serveur complet.")
-    @commands.has_guild_permissions(administrator=True)
-    @commands.bot_has_guild_permissions(manage_channels=True, manage_roles=True)
-    @discord.app_commands.describe(confirmer="Confirme la construction complète du serveur")
-    async def build(self, ctx: commands.Context, confirmer: bool = False) -> None:
-        if ctx.guild is None:
-            return
-        if not confirmer and not isinstance(ctx.interaction, discord.Interaction):
-            # Sécurité : on demande une confirmation explicite en message.
-            await ctx.reply(
-                embed=warning(
-                    "Cette commande va **créer ~45 salons, les rôles, les galeries et les menus**.\n"
-                    f"{LINE}\nRelance avec `!build confirmer:oui` pour lancer la construction.\n"
-                    "*Rien n'est supprimé : les salons existants sont réutilisés et mis à jour.*",
-                    title="Confirmation requise",
-                ),
-                mention_author=False,
-            )
-            return
-        await ctx.defer(ephemeral=False)
-        builder = BlueprintBuilder(self.bot)
-        report = await builder.run(ctx.guild)
-        self.bot.builder = builder
-        e = embed(
-            title="🏗️ Serveur construit",
-            description=f"{report.summary()}\n{LINE}\n"
-            "**Et maintenant ?**\n"
-            "• Vérifie que le rôle du bot est **au-dessus** de 👑 Owner\n"
-            "• `!refresh` pour republier les messages d'ancrage\n"
-            "• `!settings` pour voir la configuration",
-            color=HEX["mint"],
-        )
-        if report.warnings:
-            e.add_field(name="⚠️ Avertissements", value="\n".join(f"• {w}" for w in report.warnings[:8]), inline=False)
-        if report.errors:
-            e.add_field(name="❌ Erreurs", value="\n".join(f"• {x}" for x in report.errors[:8]), inline=False)
-        await ctx.reply(embed=e, mention_author=False)
-
-    @commands.hybrid_command(name="repair", aliases=["reparer", "fix"], description="Répare les salons manquants.")
-    @commands.has_guild_permissions(administrator=True)
-    async def repair(self, ctx: commands.Context) -> None:
-        if ctx.guild is None:
-            return
-        await ctx.defer()
-        builder = BlueprintBuilder(self.bot)
-        report = await builder.run(ctx.guild)
-        self.bot.builder = builder
-        await ctx.reply(
-            embed=success(
-                f"Réparation terminée : {report.summary()}.\n"
-                + ("\n" + "\n".join(f"• {w}" for w in report.warnings[:5]) if report.warnings else ""),
-                title="Serveur réparé",
-            ),
-            mention_author=False,
-        )
-
-    @commands.hybrid_command(
-        name="buildroles",
-        aliases=["roles", "choisissalons", "buildrole"],
-        description="Installe le salon « choisis tes salons » (masquer/afficher des catégories).",
-    )
-    @commands.has_guild_permissions(manage_guild=True)
-    async def buildroles(self, ctx: commands.Context) -> None:
-        if ctx.guild is None:
-            return
-        perms = ctx.guild.me.guild_permissions if ctx.guild.me else None
-        if perms and not (perms.manage_roles and perms.manage_channels):
-            await ctx.reply(
-                embed=error(
-                    "Il me manque les permissions **Gérer les rôles** et **Gérer les salons**. "
-                    "Donne-les-moi puis relance `/buildroles`."
-                ),
-                mention_author=False,
-            )
-            return
-        await ctx.defer()
-        result = await self.bot.builder.build_roles(ctx.guild)
-        channel = result.get("channel")
-        e = success(
-            "\n".join(
-                [
-                    f"**Salon :** {channel.mention if channel else '❌ introuvable'}",
-                    f"**Rôles de catégories :** {result['roles_total']} "
-                    f"({result['roles_created']} créé(s))",
-                    f"**Menu de rôles :** {'✅ publié' if result['roles_panel'] else '⚠️ non publié'}",
-                    f"**Panneau « choisis tes salons » :** {'✅ publié' if result['picker'] else '⚠️ non publié'}",
-                ]
-            )
-            + f"\n{LINE}\nTout le monde voit les catégories par défaut : les boutons servent à les **masquer**.",
-            title="Salons configurés",
-        )
-        warnings = [w for w in result.get("warnings", []) if "choisis tes salons" not in w]
-        if warnings:
-            e.add_field(name="À vérifier", value="\n".join(f"• {w}" for w in warnings[:5]), inline=False)
-        await ctx.reply(embed=e, mention_author=False)
-
-    @commands.hybrid_command(name="refresh", description="Republie les messages épinglés (règles, rôles, aide).")
-    @commands.has_guild_permissions(manage_guild=True)
-    async def refresh(self, ctx: commands.Context) -> None:
-        if ctx.guild is None:
-            return
-        await ctx.defer()
-        from ..builder import BlueprintBuilder
-
-        builder = BlueprintBuilder(self.bot)
-        channels = {c.name: c for c in ctx.guild.channels}
-        await builder._anchors(ctx.guild, channels)
-        await builder.publish_channel_picker(ctx.guild)
-        await ctx.reply(embed=success("Messages d'ancrage republiés ✦"), mention_author=False)
+    def _muted_role(self, guild: discord.Guild):
+        """Rôle muet : uniquement celui configuré (`!build set muted_role`)."""
+        row = self.db.get_guild(guild.id)
+        if row and row["muted_role"]:
+            return guild.get_role(int(row["muted_role"]))
+        return None
 
     # ── réglages ─────────────────────────────────────────────────────────
     @commands.hybrid_command(name="settings", aliases=["config"], description="Affiche la configuration du serveur.")
@@ -169,24 +65,8 @@ class Admin(commands.Cog):
         e.add_field(name="📥 Suggestions", value=ch(row["submission_channel"]), inline=True)
         e.add_field(name="🌸 Membre", value=role(row["member_role"]), inline=True)
         e.add_field(name="🛡️ Staff", value=role(row["staff_role"]), inline=True)
-        e.set_footer(text="!setlog #salon · !build · !repair")
+        e.set_footer(text="!build show · !build apply · !setlog #salon")
         await ctx.reply(embed=e, mention_author=False)
-
-    @commands.hybrid_command(name="setroles", description="Définit le salon « choisis tes salons » pour ce serveur.")
-    @commands.has_guild_permissions(manage_guild=True)
-    async def setroles(self, ctx: commands.Context, salon: discord.TextChannel) -> None:
-        if ctx.guild is None:
-            return
-        self.db.set_setting(ctx.guild.id, roles_channel=salon.id)
-        ok = await self.bot.builder.publish_channel_picker(ctx.guild, salon)
-        if not ok:
-            await ctx.reply(embed=error("Le panneau n'a pas pu être publié."), mention_author=False)
-        await ctx.reply(
-            embed=success(
-                f"Le menu de rôles et le panneau **choisis tes salons** vivent désormais dans {salon.mention}."
-            ),
-            mention_author=False,
-        )
 
     @commands.hybrid_command(name="setlog", description="Définit le salon de logs.")
     @commands.has_guild_permissions(manage_guild=True)
@@ -272,6 +152,130 @@ class Admin(commands.Cog):
         n = self.db.clear_warnings(ctx.guild.id, membre.id)
         await ctx.reply(embed=success(f"{n} avertissement(s) effacé(s) pour {membre.mention}."), mention_author=False)
 
+    # ── suppression massive des salons ───────────────────────────────────
+    def _kept_channels(self, guild: discord.Guild, raw: Optional[str]) -> list:
+        """Résout `garder` : mentions `<#id>`, identifiants ou noms de salons."""
+        if not raw:
+            return []
+        kept: list = []
+        for part in re.split(r"[,;]", raw):
+            part = part.strip()
+            if not part:
+                continue
+            match = re.match(r"^<#(\d+)>$", part)
+            channel = None
+            if match:
+                channel = guild.get_channel(int(match.group(1)))
+            elif part.isdigit():
+                channel = guild.get_channel(int(part))
+            else:
+                name = part.lstrip("#").strip().lower()
+                channel = discord.utils.find(lambda c: c.name.lower() == name, guild.channels)
+            if channel is not None and channel not in kept:
+                kept.append(channel)
+        return kept
+
+    @commands.hybrid_command(
+        name="wipe",
+        aliases=["nuke", "wipechannels", "supprimer-salons"],
+        description="Supprime TOUS les salons du serveur (confirmation par nom).",
+    )
+    @commands.has_guild_permissions(administrator=True)
+    @discord.app_commands.describe(
+        confirmer="Nom exact du serveur, pour confirmer la suppression",
+        garder="Salons à conserver (mentions, IDs ou noms séparés par des virgules)",
+    )
+    async def wipe(
+        self,
+        ctx: commands.Context,
+        confirmer: Optional[str] = None,
+        *,
+        garder: Optional[str] = None,
+    ) -> None:
+        if ctx.guild is None:
+            await ctx.reply(embed=error("Commande réservée aux serveurs."), mention_author=False)
+            return
+        guild = ctx.guild
+        kept = self._kept_channels(guild, garder)
+        targets = cleanup.plan_deletions(guild.channels, [channel.id for channel in kept])
+        kept_text = ", ".join(channel.mention for channel in kept) or "aucun"
+
+        if confirmer is None or confirmer.strip().lower() != guild.name.strip().lower():
+            if confirmer is not None:
+                await ctx.reply(
+                    embed=error(
+                        f"Confirmation invalide : écris exactement `{guild.name}` "
+                        "pour supprimer les salons."
+                    ),
+                    mention_author=False,
+                )
+                return
+            await ctx.reply(
+                embed=warning(
+                    f"Cette commande va supprimer **{len(targets)}** salon(s) de "
+                    f"**{guild.name}** :\n{cleanup.summary(targets)}\n{LINE}\n"
+                    f"Conservés : {kept_text}\n"
+                    f"Rien n'est supprimé sans confirmation.\n"
+                    f'Relance avec `!wipe confirmer:"{guild.name}"`.',
+                    title="⚠️ Suppression de tous les salons",
+                ),
+                mention_author=False,
+            )
+            return
+
+        if not targets:
+            await ctx.reply(embed=info("Aucun salon à supprimer."), mention_author=False)
+            return
+
+        await ctx.defer()
+        deleted = 0
+        failed: list[str] = []
+        # Petits lots : évite de saturer le rate limit de suppression.
+        for index in range(0, len(targets), 3):
+            batch = targets[index : index + 3]
+            results = await asyncio.gather(
+                *(channel.delete(reason=f"!wipe par {ctx.author}") for channel in batch),
+                return_exceptions=True,
+            )
+            for channel, result in zip(batch, results):
+                if isinstance(result, BaseException):
+                    failed.append(channel.name)
+                else:
+                    deleted += 1
+            await asyncio.sleep(0.6)
+
+        e = embed(
+            title="🧨 Salons supprimés",
+            description=(
+                f"**{deleted}** salon(s) supprimé(s) sur {len(targets)} demandé(s).\n"
+                f"Conservés : {kept_text}"
+            ),
+            color=HEX["rose"] if failed else HEX["mint"],
+        )
+        if failed:
+            e.add_field(
+                name="❌ Non supprimés",
+                value="\n".join(f"• {name}" for name in failed[:15])[:1024],
+                inline=False,
+            )
+        # Le salon d'origine peut avoir disparu : rapport dans les logs, dans un
+        # salon conservé, sinon en message privé.
+        destination = self.bot.builder.channel_for_setting(guild, "log_channel")
+        if not isinstance(destination, discord.TextChannel):
+            destination = next(
+                (c for c in kept if isinstance(c, discord.TextChannel)), None
+            )
+        if destination is not None:
+            try:
+                await destination.send(embed=e)
+                return
+            except discord.HTTPException:
+                pass
+        try:
+            await ctx.author.send(embed=e)
+        except discord.HTTPException:
+            pass
+
     @commands.hybrid_command(name="purge", aliases=["clear"], description="Supprime des messages.")
     @commands.has_guild_permissions(manage_messages=True)
     async def purge(self, ctx: commands.Context, nombre: int = 10) -> None:
@@ -295,12 +299,15 @@ class Admin(commands.Cog):
             mention_author=False,
         )
 
-    @commands.hybrid_command(name="mute", description="Rend un membre muet (rôle 🔇 Muted).")
+    @commands.hybrid_command(name="mute", description="Rend un membre muet (rôle configuré).")
     @commands.has_guild_permissions(moderate_members=True)
     async def mute(self, ctx: commands.Context, membre: discord.Member) -> None:
-        role = discord.utils.get(ctx.guild.roles, name="🔇 Muted")
+        role = self._muted_role(ctx.guild)
         if role is None:
-            await ctx.reply(embed=error("Rôle 🔇 Muted introuvable. Lance `!build`."), mention_author=False)
+            await ctx.reply(
+                embed=error("Aucun rôle muet configuré : `!build set muted_role @rôle`."),
+                mention_author=False,
+            )
             return
         await membre.add_roles(role, reason=f"Mute par {ctx.author}")
         await ctx.reply(embed=success(f"{membre.mention} est maintenant muet."), mention_author=False)
@@ -308,7 +315,7 @@ class Admin(commands.Cog):
     @commands.hybrid_command(name="unmute", description="Rend la parole à un membre.")
     @commands.has_guild_permissions(moderate_members=True)
     async def unmute(self, ctx: commands.Context, membre: discord.Member) -> None:
-        role = discord.utils.get(ctx.guild.roles, name="🔇 Muted")
+        role = self._muted_role(ctx.guild)
         if role:
             await membre.remove_roles(role, reason=f"Unmute par {ctx.author}")
         await ctx.reply(embed=success(f"{membre.mention} peut de nouveau parler."), mention_author=False)
@@ -330,7 +337,7 @@ class Admin(commands.Cog):
             return
         self.db.set_birthday(ctx.guild.id, ctx.author.id, day, month)
         await ctx.reply(
-            embed=success(f"Anniversaire enregistré : **{day:02d}/{month:02d}** 🎂\nTu seras célébré ce jour-là."),
+            embed=success(f"Anniversaire enregistré : **{day:02d}/{month:02d}** 🎂\nAucune annonce automatique."),
             mention_author=False,
         )
 
@@ -404,16 +411,16 @@ class Admin(commands.Cog):
         self.db.reset_guild(ctx.guild.id)
         await ctx.reply(embed=success("Données du serveur réinitialisées."), mention_author=False)
 
-    # ── galeries : publier une PFP dans un salon ─────────────────────────
+    # ── galeries : publier une PFP importée dans un salon ───────────────
     @commands.hybrid_command(
         name="post",
         aliases=["publier", "addpfp", "galerie"],
-        description="Publie une PFP dans un salon galerie (staff).",
+        description="Publie une image importée dans un salon galerie (staff).",
     )
     @commands.has_guild_permissions(manage_messages=True)
     @discord.app_commands.describe(
         theme="Thème / salon galerie cible",
-        image="Image à publier (ou joins-la au message)",
+        image="Image à publier (obligatoire, ou joins-la au message)",
         titre="Titre affiché sur l'embed",
     )
     async def post(
@@ -427,15 +434,17 @@ class Admin(commands.Cog):
         if ctx.guild is None:
             return
         await ctx.defer()
+        from .. import assets as asset_lib
         from ..ui import SaveView
-        from .gallery import THEME_LABELS, resolve_theme
 
-        key = resolve_theme(theme) or "purple"
-        label, desc = THEME_LABELS.get(key, ("🌌 Galerie", "Sélection du staff"))
-        channel = self.bot.gallery_channel_for(ctx.guild, key)
+        key = asset_lib.safe_theme(theme) if theme else ""
+        channel = self.bot.builder.gallery_channel_for(ctx.guild, key or None)
         if not isinstance(channel, discord.TextChannel):
             await ctx.reply(
-                embed=error(f"Salon galerie introuvable pour `{key}`. Lance `!repair`."),
+                embed=error(
+                    f"Aucun salon galerie pour `{key}`. Configure `!build set gallery_channel #salon` "
+                    "ou le thème d'un salon (`!build channel edit`)."
+                ),
                 mention_author=False,
             )
             return
@@ -449,38 +458,53 @@ class Admin(commands.Cog):
                 )
             except discord.HTTPException:
                 attachment = None
+        if attachment is None:
+            await ctx.reply(
+                embed=error("Aucune image fournie. Joint ton image à la commande `!post`."),
+                mention_author=False,
+            )
+            return
 
-        files = []
+        raw = await attachment.read()
+        try:
+            asset_lib.store_bytes(
+                self.db,
+                ctx.guild.id,
+                key,
+                raw,
+                attachment.filename,
+                title=titre or attachment.filename,
+                author_id=ctx.author.id,
+            )
+        except ValueError as exc:
+            await ctx.reply(embed=error(str(exc)), mention_author=False)
+            return
+
         e = embed(
-            title=f"✦ {titre or label}",
-            description=desc,
+            title=f"✦ {titre or key}",
+            description=f"Image importée · thème `{key}`",
             color=art.palette_for(key)[1],
             footer=f"{CONFIG.display_name(ctx.guild)} · publié par le staff",
         )
-        if attachment is not None:
-            raw = await attachment.read()
-            files.append(discord.File(io.BytesIO(raw), filename=attachment.filename))
-            e.set_image(url=f"attachment://{attachment.filename}")
-        else:
-            generated = art.make_abstract(1024, key, random.randint(0, 9999))
-            files.append(discord.File(io.BytesIO(art.to_bytes(generated)), filename="pfp.png"))
-            e.set_image(url="attachment://pfp.png")
+        e.set_image(url=f"attachment://{attachment.filename}")
         e.add_field(name="Thème", value=f"`{key}`", inline=True)
         e.add_field(name="Sauvegarde", value="Bouton 💎 ou `!save` en réponse", inline=True)
 
-        msg = await channel.send(embed=e, files=files, view=SaveView())
+        msg = await channel.send(
+            embed=e,
+            file=discord.File(io.BytesIO(raw), filename=attachment.filename),
+            view=SaveView(),
+        )
         self.db.add_item(
             ctx.guild.id,
             channel.id,
             msg.id,
-            titre or f"{label} · staff",
-            key,
-            0,
+            titre or key,
             author_id=ctx.author.id,
             source="staff",
         )
         await ctx.reply(
-            embed=success(f"PFP publiée dans {channel.mention} ✦", title="Publiée"),
+            embed=success(f"Image publiée dans {channel.mention} et ajoutée à la bibliothèque ✦", title="Publiée"),
             mention_author=False,
         )
 
@@ -495,21 +519,6 @@ class Admin(commands.Cog):
             color=HEX["cyan"],
         )
         await ctx.reply(embed=e, mention_author=False)
-
-    @commands.hybrid_command(name="preview", description="Aperçu des visuels du serveur (icône, bannière).")
-    @commands.has_guild_permissions(manage_guild=True)
-    async def preview(self, ctx: commands.Context) -> None:
-        icon = art.make_icon(512)
-        banner = art.make_banner(960, 540, title=CONFIG.display_name(ctx.guild))
-        await ctx.reply(
-            embed=embed("✨ Identité visuelle", "Aperçu généré par le bot.", color=HEX["violet"]),
-            files=[
-                discord.File(io.BytesIO(art.to_bytes(icon)), filename="icon.png"),
-                discord.File(io.BytesIO(art.to_bytes(banner)), filename="banner.png"),
-            ],
-            mention_author=False,
-        )
-
 
 async def setup(bot) -> None:
     await bot.add_cog(Admin(bot))

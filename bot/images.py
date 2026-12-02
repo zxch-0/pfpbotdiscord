@@ -81,6 +81,23 @@ def ellipsize(draw: ImageDraw.ImageDraw, text: str, f, max_width: float) -> str:
     return text + "…"
 
 
+def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, f, max_width: float) -> list[str]:
+    """Découpe un texte libre en lignes qui tiennent dans `max_width`."""
+    words = text.split()
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        if not current or _text_width(draw, candidate, f) <= max_width:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
 def draw_art(
     draw: ImageDraw.ImageDraw,
     xy: tuple[float, float],
@@ -134,7 +151,19 @@ def round_avatar(img: Image.Image, size: int, ring: str = "#8B5CF6", ring_w: int
 
 
 def placeholder_avatar(size: int, seed: int = 0) -> Image.Image:
-    return art.make_abstract(size, "purple", seed)
+    """Silhouette neutre (aucune image générée) quand un avatar est indisponible."""
+    size = int(size)
+    img = Image.new("RGB", (size, size), art.hex_to_rgb("#1E1B2E"))
+    d = ImageDraw.Draw(img)
+    d.ellipse(
+        (size * 0.30, size * 0.16, size * 0.70, size * 0.56),
+        fill=art.hex_to_rgb("#4C4464"),
+    )
+    d.ellipse(
+        (size * 0.16, size * 0.62, size * 0.84, size * 1.10),
+        fill=art.hex_to_rgb("#4C4464"),
+    )
+    return img
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -146,8 +175,13 @@ def welcome_card(
     member_count: int,
     guild_name: str = "",
     key: str = "purple",
-    channel_count: int = 34,
+    message: str = "",
 ) -> Image.Image:
+    """Carte de bienvenue : uniquement les données fournies par l'utilisateur.
+
+    Aucun slogan n'est dessiné par défaut : `message` n'apparaît que s'il est
+    transmis par l'appelant (commande `!welcome`).
+    """
     W, H = 1024, 512
     guild_name = sanitize(guild_name) or sanitize(CONFIG.brand)
     bg = art.ambient_base((W, H), ["#0B0A12", "#2A1352", "#7C3AED", "#F472B6"], seed=3, angle=90).convert("RGB")
@@ -160,22 +194,23 @@ def welcome_card(
     framed = art.make_avatar_frame(avatar, av_size + 60, key).convert("RGBA")
     bg.paste(framed, (W - av_size - 150, (H - framed.height) // 2), framed)
 
-    # Texte
-    draw_art(d, (70, 74), "BIENVENUE CHEZ", 22, "semibold", (196, 181, 253, 235))
-    art.sparkle(d, 82, 138, 14, (253, 230, 138, 255))
-    # Nom du serveur : taille adaptée (arabe, latin, un peu long…)
+    # Texte : uniquement le nom du serveur, le pseudo et le message fourni.
+    art.sparkle(d, 82, 74, 14, (253, 230, 138, 255))
     f_title = fit_font(d, guild_name, 470, 52, "black")
-    draw_art(d, (104, 100), guild_name, f_title.size, "black", (248, 250, 252, 255))
+    draw_art(d, (70, 68), guild_name, f_title.size, "black", (248, 250, 252, 255))
 
     art.sparkle(d, 88, 226, 13, (253, 230, 138, 255))
     safe_name = sanitize(username)
     f_name = fit_font(d, safe_name, 390, 46, "bold")
     pill(d, (106, 206), safe_name, f_name, (11, 10, 18, 255), (139, 92, 246, 235), max_width=400)
-    draw_art(d, (74, 278), "Prends tes rôles, choisis ta galerie et", 22, "regular", (226, 232, 240, 220))
-    draw_art(d, (74, 310), "trouve la photo de profil parfaite.", 22, "regular", (226, 232, 240, 220))
+    if message:
+        f_msg = _font_for(message, 22, "regular")
+        y = 278
+        for line in _wrap_lines(d, sanitize(message), f_msg, 520)[:3]:
+            draw_art(d, (74, y), line, 22, "regular", (226, 232, 240, 220))
+            y += 32
 
-    x2, _ = pill(d, (72, 366), f"{member_count} MEMBRES", art.font(20, "semibold"), (11, 10, 18, 255), (34, 211, 238, 225))
-    pill(d, (x2 + 14, 366), f"{channel_count} SALONS", art.font(20, "semibold"), (11, 10, 18, 255), (244, 114, 182, 225))
+    pill(d, (72, 366), f"{member_count} MEMBRES", art.font(20, "semibold"), (11, 10, 18, 255), (34, 211, 238, 225))
 
     # Filet dégradé
     for i in range(420):
@@ -293,7 +328,7 @@ def drop_card(title: str, pfp: Image.Image, author: str = "", key: str = "drop")
 
 def collage(images: Sequence[Image.Image], size: int = 1024, columns: int = 3) -> Image.Image:
     if not images:
-        return art.make_abstract(size, "purple", 0)
+        return Image.new("RGB", (size, size), art.hex_to_rgb("#0B0A12"))
     imgs = list(images[: columns * columns])
     n = len(imgs)
     rows = math.ceil(n / columns)

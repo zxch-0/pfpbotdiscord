@@ -23,7 +23,6 @@ from discord.ext import commands
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bot import art  # noqa: E402
 from bot.builder import BlueprintBuilder  # noqa: E402
 from bot.config import CONFIG  # noqa: E402
 from bot.database import Database  # noqa: E402
@@ -52,8 +51,6 @@ class HealthServer:
                 web.get("/health", self.health),
                 web.get("/stats", self.stats),
                 web.get("/invite", self.invite),
-                web.get("/banner.png", self.banner),
-                web.get("/icon.png", self.icon),
             ]
         )
         self.runner = web.AppRunner(app)
@@ -94,11 +91,6 @@ class HealthServer:
     async def invite(self, request: web.Request) -> web.Response:
         raise web.HTTPFound(self.bot.invite_url())
 
-    async def banner(self, request: web.Request) -> web.Response:
-        return web.Response(body=art.to_bytes(art.make_banner(960, 540, title=self.bot.brand)), content_type="image/png")
-
-    async def icon(self, request: web.Request) -> web.Response:
-        return web.Response(body=art.to_bytes(art.make_icon(512)), content_type="image/png")
 
 
 HEALTH_HTML = """<!doctype html>
@@ -177,7 +169,11 @@ class PfpBot(commands.Bot):
             help_command=None,
             case_insensitive=True,
             strip_after_prefix=True,
-            activity=discord.Activity(type=discord.ActivityType.watching, name="les plus belles PFP ✦"),
+            activity=(
+                discord.Activity(type=discord.ActivityType.watching, name=CONFIG.presence)
+                if CONFIG.presence
+                else None
+            ),
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
         )
         self.config = CONFIG
@@ -190,14 +186,14 @@ class PfpBot(commands.Bot):
         self.synced = False
         self.tree.on_error = self.on_app_command_error
         self._views: dict[str, discord.ui.View] = {}
-        self._theme_overrides: set[str] = set()
+        self._custom_views_ready = False
 
     # ── cycle de vie ─────────────────────────────────────────────────────
     async def setup_hook(self) -> None:
         self.session = aiohttp.ClientSession()
         self.add_check(self._global_check)
 
-        for cog in ("gallery", "social", "admin", "events", "help"):
+        for cog in ("build", "gallery", "social", "admin", "help"):
             try:
                 await self.load_extension(f"bot.cogs.{cog}")
                 log.info("Cog chargé : %s", cog)
@@ -232,9 +228,11 @@ class PfpBot(commands.Bot):
             guild = self.get_guild(CONFIG.guild_id)
             if guild and guild.get_member(self.user.id) is None:
                 log.warning("Le bot n'est pas (encore) visible sur le serveur %s", CONFIG.guild_id)
-        await self.change_presence(
-            activity=discord.Activity(type=discord.ActivityType.watching, name=f"{sum(g.member_count or 0 for g in self.guilds)} membres ✦ !help"),
-        )
+        self.register_custom_views()
+        if CONFIG.presence:
+            await self.change_presence(
+                activity=discord.Activity(type=discord.ActivityType.watching, name=CONFIG.presence)
+            )
 
     async def close(self) -> None:
         try:
@@ -267,30 +265,69 @@ class PfpBot(commands.Bot):
         if ctx.guild is None and not ctx.author.bot:
             # Commandes utilisables en MP pour la galerie, mais pas l'admin.
             if ctx.command and ctx.command.qualified_name.split()[0] in (
-                "build", "repair", "settings", "setlog", "reset", "export", "purge", "warn", "warnings",
+                "build", "settings", "setlog", "setdrop", "setgallery", "setsubmit",
+                "reset", "export", "purge", "warn", "warnings", "mute", "unmute",
+                "import", "delasset", "post",
             ):
                 raise commands.CheckFailure("Cette commande doit être utilisée dans un serveur.")
         return True
 
     # ── vues persistantes ────────────────────────────────────────────────
     def register_persistent_views(self) -> None:
-        from bot.ui import ChannelPickerView, RulesView
+        from bot.ui import RulesView, SaveView
 
         rules = RulesView()
         self.add_view(rules)
         self._views["rules"] = rules
+        save = SaveView()
+        self.add_view(save)
+        self._views["save"] = save
 
-        # « Choisis tes salons » : la vue doit exister avant que Discord n'envoie
-        # les interactions, sinon les boutons restent grisés après un redémarrage.
-        picker = ChannelPickerView()
-        self.add_view(picker)
-        self._views["channels"] = picker
+    def register_custom_views(self) -> None:
+        """Ré-enregistre menus de rôles et boutons du build après un redémarrage."""
+        if self._custom_views_ready:
+            return
+        self._custom_views_ready = True
+        from bot.blueprint import load_build
+        from bot.builder import build_button_id
+        from bot.ui import BuildButtonView, RolesView
 
-    def persistent_view_for(self, kind: str, guild_id: int, channel_id: int) -> discord.ui.View:
-        """Vue attachée aux messages d'exemple des galeries (bouton persistant)."""
-        from bot.ui import SaveView
-
-        return SaveView()
+        for guild in self.guilds:
+            try:
+                spec = load_build(self.db, guild.id)
+            except Exception:
+                continue
+            if spec is None:
+                continue
+            for message in spec.messages:
+                if not message.button:
+                    continue
+                self.add_view(
+                    BuildButtonView(
+                        message.button,
+                        build_button_id(guild.id, message.key),
+                        message.button_label,
+                        message.button_emoji,
+                    )
+                )
+            for menu in spec.role_menus:
+                roles = []
+                for ref in menu.roles:
+                    role = None
+                    if ref.isdigit():
+                        role = guild.get_role(int(ref))
+                    if role is None:
+                        role = discord.utils.get(guild.roles, name=ref)
+                    if role:
+                        roles.append(role)
+                if not roles:
+                    continue
+                view = RolesView(
+                    {menu.title: [r.name for r in roles]},
+                    {r.name: r for r in roles},
+                    guild.id,
+                )
+                self.add_view(view)
 
     # ── utilitaires publics ──────────────────────────────────────────────
     def invite_url(self, permissions: int = 8) -> str:
@@ -301,17 +338,13 @@ class PfpBot(commands.Bot):
     def gallery_channel_for(self, guild: discord.Guild, key: str):
         return self.builder.gallery_channel_for(guild, key)
 
-    def register_theme(self, key: str) -> None:
-        self._theme_overrides.add(key)
-
     def log_channel_id(self, guild: discord.Guild) -> int | None:
         row = self.db.get_guild(guild.id)
         if row and row["log_channel"]:
             return int(row["log_channel"])
         if CONFIG.log_channel_id:
             return CONFIG.log_channel_id
-        ch = next((c for c in guild.text_channels if "logs-bot" in c.name or "logs" in c.name), None)
-        return ch.id if ch else None
+        return None
 
     async def send_log(self, guild: discord.Guild, emb: discord.Embed) -> None:
         cid = self.log_channel_id(guild)
